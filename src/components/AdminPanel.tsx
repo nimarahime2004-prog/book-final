@@ -919,7 +919,7 @@ export function AdminPanel({ currentUser, onBackToUserPanel, onLogout, onCostPer
       updatedAt: Date.now(),
       designConfig: {
         ...(book.designConfig || {}),
-        textAlignment: book.designConfig?.textAlignment || ('right' as const),
+        textAlignment: book.designConfig?.textAlignment || ('both' as const),
         fontFamily: book.designConfig?.fontFamily || 'Vazirmatn Medium',
         themeId: book.designConfig?.themeId || ('spiritual' as any),
         showHeader: book.designConfig?.showHeader ?? false,

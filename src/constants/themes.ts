@@ -213,6 +213,27 @@ export const BOOK_TRIM_SIZES: {
   },
 ];
 
+export const PAGE_BACKGROUND_PRESETS: {
+  id: string;
+  name: string;
+  color: string;
+  category: 'کلاسیک' | 'کرمی و کاغذی' | 'پاستیلی';
+  textColor?: string;
+}[] = [
+  { id: 'pure_white', name: 'سفید خالص چاپی', color: '#FFFFFF', category: 'کلاسیک', textColor: '#111827' },
+  { id: 'soft_gray', name: 'طوسی مهتابی روشن', color: '#F8FAFC', category: 'کلاسیک', textColor: '#1E293B' },
+  { id: 'warm_cream', name: 'کرمی گرم کتابی', color: '#FBF6EA', category: 'کرمی و کاغذی', textColor: '#241C14' },
+  { id: 'ivory_novel', name: 'عاجی لطیف رمان', color: '#FDFBF7', category: 'کرمی و کاغذی', textColor: '#262626' },
+  { id: 'antique_kraft', name: 'کاهی کهن (سپیا)', color: '#F5EEDB', category: 'کرمی و کاغذی', textColor: '#281E14' },
+  { id: 'silk_sand', name: 'شنی ابریشمی', color: '#FAF6ED', category: 'کرمی و کاغذی', textColor: '#1E1E24' },
+  { id: 'pastel_sky', name: 'پاستیلی آبی آسمانی', color: '#EFF6FF', category: 'پاستیلی', textColor: '#1E293B' },
+  { id: 'pastel_azure', name: 'پاستیلی فیروزه‌ای', color: '#F0F7F9', category: 'پاستیلی', textColor: '#132832' },
+  { id: 'pastel_mint', name: 'پاستیلی سبز نعنایی', color: '#ECFDF5', category: 'پاستیلی', textColor: '#142617' },
+  { id: 'pastel_rose', name: 'پاستیلی صورتی رز', color: '#FFF1F2', category: 'پاستیلی', textColor: '#2D1A22' },
+  { id: 'pastel_lavender', name: 'پاستیلی یاسی آرام', color: '#F5F3FF', category: 'پاستیلی', textColor: '#231942' },
+  { id: 'pastel_butter', name: 'پاستیلی زرد کره‌ای', color: '#FEFCE8', category: 'پاستیلی', textColor: '#2A2210' },
+];
+
 export const DEFAULT_DESIGN_CONFIG: BookDesignConfig = {
   themeId: 'spiritual',
   headerText: '',
@@ -230,6 +251,7 @@ export const DEFAULT_DESIGN_CONFIG: BookDesignConfig = {
     authorSize: 13,
     showMotif: true,
     showDivider: true,
+    showTitlePageAfterCoverImage: true,
   },
   fontSize: 'medium',
   heading1Size: 22,
@@ -246,5 +268,5 @@ export const DEFAULT_DESIGN_CONFIG: BookDesignConfig = {
   trimSize: 'ruqai',
   continuousFlow: true,
   excludedChunkIds: [],
-  textAlignment: 'right', // استاندارد راست‌چین جهت جلوگیری از کشیدگی بد جاستیفای در ورد
+  textAlignment: 'both', // متن پاراگراف‌ها جاستیفای استاندارد و سرتیترها و خط آخر تراز تمیز
 };

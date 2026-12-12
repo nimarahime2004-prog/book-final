@@ -1741,6 +1741,7 @@ export default function App() {
             />
 
             <ExportDesignModal
+              key={project.id}
               isOpen={isDesignModalOpen}
               onClose={() => setIsDesignModalOpen(false)}
               project={project}
@@ -1980,6 +1981,7 @@ export default function App() {
       />
 
       <ExportDesignModal
+        key={project.id}
         isOpen={isDesignModalOpen}
         onClose={() => setIsDesignModalOpen(false)}
         project={project}

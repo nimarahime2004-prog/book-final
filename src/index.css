@@ -110,13 +110,40 @@
 .book-render-content.book-align-right p,
 .book-align-right p {
   text-align: right !important;
+  text-align-last: right !important;
   text-justify: none !important;
 }
 
 .book-render-content.book-align-both p,
 .book-align-both p {
   text-align: justify !important;
+  text-align-last: right !important;
   text-justify: inter-word !important;
+}
+
+/* Headings, captions, and dividers must NEVER be justified */
+.book-render-content h1,
+.book-render-content h2,
+.book-render-content h3,
+.book-render-content h4,
+.book-render-content h5,
+.book-render-content h6,
+.book-render-content figcaption,
+.book-render-content .book-fleuron-divider {
+  text-justify: none !important;
+  text-align-last: auto !important;
+}
+
+.book-render-content h1 {
+  text-align: center !important;
+}
+
+.book-render-content h2,
+.book-render-content h3,
+.book-render-content h4,
+.book-render-content h5,
+.book-render-content h6 {
+  text-align: right !important;
 }
 
 /* Prevent accidental horizontal margins or indents from pushing text outside page bounds */
@@ -314,10 +341,74 @@
     print-color-adjust: exact !important;
   }
 
+  .print-bg-layer {
+    position: fixed !important;
+    top: -40mm !important;
+    left: -20mm !important;
+    right: -20mm !important;
+    bottom: -40mm !important;
+    z-index: 0 !important;
+    pointer-events: none !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .print-watermark-layer {
+    position: fixed !important;
+    inset: 0 !important;
+    z-index: 45 !important;
+    pointer-events: none !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    overflow: hidden !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .book-page-content-wrapper {
+    position: relative !important;
+    z-index: 10 !important;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow-wrap: break-word !important;
+    word-break: normal !important;
+  }
+
   .book-page,
   .book-cover-page {
     page-break-after: always;
     break-after: page;
+  }
+
+  .book-cover-image-page {
+    page: cover_fullbleed;
+    position: relative !important;
+    z-index: 60 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    page-break-after: always !important;
+    break-after: page !important;
+    overflow: hidden !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+
+  .book-cover-image-page img {
+    width: 100% !important;
+    height: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    object-fit: cover !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    display: block !important;
   }
 
   .book-chapter-break {
@@ -356,9 +447,9 @@
   }
 
   /* Memory & GPU optimization for high-capacity 100-500+ page books */
-  .print-only img,
-  .print-only .book-embedded-image,
-  .print-only .book-illustration-wrap img {
+  .print-only .book-chapter-break img,
+  .print-only .book-chapter-break .book-embedded-image,
+  .print-only .book-chapter-break .book-illustration-wrap img {
     max-width: 85% !important;
     max-height: 380px !important;
     height: auto !important;
@@ -366,14 +457,6 @@
     page-break-inside: avoid !important;
     break-inside: avoid !important;
     image-rendering: auto !important;
-  }
-
-  .book-page-content-wrapper {
-    box-sizing: border-box !important;
-    width: 100% !important;
-    max-width: 100% !important;
-    overflow-wrap: break-word !important;
-    word-break: normal !important;
   }
 }
 

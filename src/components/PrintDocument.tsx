@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo } from 'react';
 import { BookProject } from '../types.ts';
 import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../constants/themes.ts';
-import { groupChunksIntoChapters, type GroupedChapter } from '../utils/exporter.ts';
+import {
+  groupChunksIntoChapters,
+  extractLeadingCoverImageFromChapters,
+  type GroupedChapter,
+} from '../utils/exporter.ts';
 
 interface PrintDocumentProps {
   project: BookProject;
@@ -13,6 +17,20 @@ function escapeCssContent(value: string): string {
   return (value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ').trim();
 }
 
+function getTrimPageCssSize(trimSize?: string): string {
+  switch (trimSize) {
+    case 'ruqai':
+      return '145mm 215mm';
+    case 'vaziri':
+      return '175mm 250mm';
+    case 'pocket':
+      return '115mm 165mm';
+    case 'rahli':
+    default:
+      return 'A4 portrait';
+  }
+}
+
 export const PrintDocument: React.FC<PrintDocumentProps> = ({
   project,
   preparedChapters,
@@ -20,7 +38,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
 }) => {
   const design = project?.designConfig || DEFAULT_DESIGN_CONFIG;
 
-  const chapters = useMemo(() => {
+  const rawChapters = useMemo(() => {
     if (Array.isArray(preparedChapters) && preparedChapters.length > 0) {
       return preparedChapters;
     }
@@ -29,6 +47,11 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
     }
     return groupChunksIntoChapters(project.chunks, design.excludedChunkIds, pageRange);
   }, [preparedChapters, project, design.excludedChunkIds, pageRange]);
+
+  const { coverImageSrc, chapters } = useMemo(
+    () => extractLeadingCoverImageFromChapters(rawChapters, design.coverPage?.coverImage),
+    [rawChapters, design.coverPage?.coverImage]
+  );
 
   const defaultThemeFallback = BOOK_THEMES.spiritual || {
     id: 'spiritual',
@@ -72,7 +95,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
     }
   }, [pageBgColor]);
 
-  if (!project || chapters.length === 0) {
+  if (!project || (chapters.length === 0 && !coverImageSrc)) {
     return null;
   }
 
@@ -120,8 +143,8 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
 
   const horizontalPaddingStyle = `${horizontalMarginMm}mm`;
   const paragraphSpacingClass = `p-spacing-${design.paragraphSpacing || 'normal'}`;
-  const isJustified = design.textAlignment === 'both';
-  const textAlignClass = isJustified ? 'text-justify book-align-both' : 'text-right book-align-right';
+  const isJustified = design.textAlignment !== 'right';
+  const textAlignClass = isJustified ? 'book-align-both' : 'book-align-right';
 
   const totalSectionsCount = chapters.reduce(
     (sum, ch) => sum + (Array.isArray(ch.sections) && ch.sections.length > 0 ? ch.sections.length : 1),
@@ -131,10 +154,11 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
 
   const headerLabel = showRunningHeader ? escapeCssContent(rawHeaderParts.join(' • ')) : '';
   const footerLabel = hasFooterText ? escapeCssContent(rawFooterParts.join(' • ')) : '';
+  const pageSizeCss = getTrimPageCssSize(design.trimSize);
 
   const dynamicPageCss = `
     @page {
-      size: A4 portrait;
+      size: ${pageSizeCss};
       margin: ${topMarginMm}mm 0mm ${bottomMarginMm}mm 0mm !important;
       background: ${pageBgColor};
       @top-left {
@@ -177,7 +201,21 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
       @bottom-center { content: none !important; border: none !important; }
       @bottom-right { content: none !important; border: none !important; }
     }
+    @page cover_fullbleed {
+      size: ${pageSizeCss};
+      margin: 0mm !important;
+      @top-left { content: none !important; border: none !important; }
+      @top-center { content: none !important; border: none !important; }
+      @top-right { content: none !important; border: none !important; }
+      @bottom-left { content: none !important; border: none !important; }
+      @bottom-center { content: none !important; border: none !important; }
+      @bottom-right { content: none !important; border: none !important; }
+    }
   `;
+
+  const showTextTitlePage =
+    design.showCoverPage !== false &&
+    (!coverImageSrc || design.coverPage?.showTitlePageAfterCoverImage !== false);
 
   return (
     <div
@@ -198,21 +236,31 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
     >
       <style dangerouslySetInnerHTML={{ __html: dynamicPageCss }} />
 
-      {/* Optional Watermark Text (disabled on huge >120-section books to avoid Skia layer OOM) */}
-      {design.watermarkText?.trim() && totalSectionsCount <= 120 && (
-        <div className="fixed inset-0 pointer-events-none flex items-center justify-center select-none z-0 overflow-hidden opacity-[0.06]">
+      {/* Full-bleed Page Background Layer across all printed pages */}
+      <div
+        className="print-bg-layer"
+        style={{ backgroundColor: pageBgColor }}
+        aria-hidden="true"
+      />
+
+      {/* Watermark Layer (always applied across all pages regardless of book length) */}
+      {design.watermarkText?.trim() && (
+        <div className="print-watermark-layer" aria-hidden="true">
           <div
-            className="transform -rotate-45 text-5xl sm:text-7xl font-bold tracking-widest whitespace-nowrap"
-            style={{ color: theme.headingColor }}
+            className="transform -rotate-45 text-5xl sm:text-6xl font-extrabold tracking-widest whitespace-nowrap text-center px-8"
+            style={{
+              color: heading1Color || textColor,
+              opacity: 0.14,
+            }}
           >
-            {design.watermarkText}
+            {design.watermarkText.trim()}
           </div>
         </div>
       )}
 
       {/* Subtle SVG Patterns (only for normal-sized books; skipped on large >80-section books to prevent Chromium print hang) */}
       {!isLargeBook && design.backgroundPattern === 'arabesque' && (
-        <div className="fixed inset-0 pointer-events-none opacity-[0.04] z-0 flex items-center justify-center">
+        <div className="fixed inset-0 pointer-events-none opacity-[0.04] z-[2] flex items-center justify-center">
           <svg width="600" height="600" viewBox="0 0 100 100" fill="none" stroke="currentColor" strokeWidth="0.5">
             <circle cx="50" cy="50" r="45" />
             <circle cx="50" cy="50" r="35" strokeDasharray="2 2" />
@@ -224,13 +272,23 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
       )}
 
       {!isLargeBook && design.backgroundPattern === 'geometry' && (
-        <div className="fixed inset-0 pointer-events-none opacity-[0.04] z-0 flex items-center justify-center">
+        <div className="fixed inset-0 pointer-events-none opacity-[0.04] z-[2] flex items-center justify-center">
           <svg width="600" height="600" viewBox="0 0 100 100" fill="none" stroke="currentColor" strokeWidth="0.4">
             <rect x="15" y="15" width="70" height="70" transform="rotate(45 50 50)" />
             <rect x="15" y="15" width="70" height="70" />
             <circle cx="50" cy="50" r="35" />
             <circle cx="50" cy="50" r="20" strokeDasharray="1 1" />
           </svg>
+        </div>
+      )}
+
+      {/* Full-Page Cover Image (Page 1 edge-to-edge) when cover is an image */}
+      {coverImageSrc && (
+        <div
+          className="book-cover-image-page"
+          style={{ backgroundColor: pageBgColor }}
+        >
+          <img src={coverImageSrc} alt={project.title || 'جلد کتاب'} />
         </div>
       )}
 
@@ -248,8 +306,8 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
           direction: 'rtl',
         }}
       >
-        {/* Cover Page / Title Page */}
-        {design.showCoverPage !== false &&
+        {/* Title & Metadata Page */}
+        {showTextTitlePage &&
           (() => {
             const cover = design.coverPage || {};
             const coverLayout = cover.layout || 'center';
@@ -261,6 +319,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
             const cleanOrig =
               rawOrig && rawOrig !== coverTitle && rawOrig !== 'Untitled Book' && rawOrig !== 'New Book' ? rawOrig : '';
             const coverSubtitle = cover.subtitle?.trim() || cleanOrig;
+            const isLatinSubtitle = /[A-Za-z]/.test(coverSubtitle) && !/[\u0600-\u06FF]/.test(coverSubtitle);
             const rawAuthor = project.author?.trim() || '';
             const cleanAuthor = rawAuthor && rawAuthor !== 'نامشخص' ? rawAuthor : '';
             const coverAuthor = cover.author?.trim() || cleanAuthor;
@@ -303,7 +362,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
                 )}
 
                 <h1
-                  className="font-extrabold mb-3 tracking-tight leading-snug max-w-3xl"
+                  className="font-extrabold mb-3 tracking-tight leading-snug max-w-3xl w-full"
                   style={{
                     fontSize: `${titleSizePt}pt`,
                     color: titleColor,
@@ -315,8 +374,8 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
 
                 {coverSubtitle && (
                   <h2
-                    className="font-normal opacity-80 mb-5 font-serif"
-                    dir="auto"
+                    className="font-normal opacity-85 mb-5 font-serif w-full max-w-3xl"
+                    dir={isLatinSubtitle ? 'ltr' : 'rtl'}
                     style={{
                       fontSize: `${subtitleSizePt}pt`,
                       color: subtitleColor,
@@ -335,7 +394,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
                 )}
 
                 <div
-                  className="space-y-3 font-medium opacity-90 my-8 leading-relaxed"
+                  className="space-y-3 font-medium opacity-90 my-8 leading-relaxed w-full"
                   style={{
                     fontSize: `${authorSizePt}pt`,
                     color: authorColor,
@@ -403,7 +462,6 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
                   className={`book-render-content ${fontSizeClass} ${paragraphSpacingClass} ${textAlignClass}`}
                   style={{
                     lineHeight: lineSpacingStyle,
-                    textAlign: isJustified ? 'justify' : 'right',
                   }}
                 >
                   {sections.map(sec => (

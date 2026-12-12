@@ -259,7 +259,7 @@ export function AdminBookEditorModal({
       createdAt: book.createdAt || Date.now(),
       updatedAt: Date.now(),
       designConfig: {
-        textAlignment: 'right' as const,
+        textAlignment: book?.designConfig?.textAlignment || ('both' as const),
         fontFamily: 'Vazirmatn Medium',
         themeId: 'spiritual' as any,
         showHeader: book?.designConfig?.showHeader ?? false,

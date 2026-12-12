@@ -8,6 +8,11 @@ import { zarinpalService } from './zarinpalService.ts';
 import { bitpayService } from './bitpayService.ts';
 import { bookCacheManager } from './bookCacheManager.ts';
 import { handleExportDocxRequest } from './docxExporter.ts';
+import {
+  handleStartProtectedPdf,
+  handleAppendProtectedPdfPages,
+  handleFinalizeProtectedPdf,
+} from './protectedPdf.ts';
 
 // Helper to extract authenticated user from Authorization header
 export function getAuthUser(req: express.Request): User | null {
@@ -1655,6 +1660,9 @@ ${urls.map((u) => `  <url>
 
   // High-Capacity Server-Side DOCX Generation (Engineered for books with 100 to 1000+ pages)
   app.post('/api/export/docx', handleExportDocxRequest);
+  app.post('/api/export/protected-pdf/start', handleStartProtectedPdf);
+  app.post('/api/export/protected-pdf/append', handleAppendProtectedPdfPages);
+  app.post('/api/export/protected-pdf/finalize', handleFinalizeProtectedPdf);
   app.get('/api/books/:id/export/docx', (req, res) => {
     req.body = {
       ...(req.body || {}),

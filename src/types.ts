@@ -494,6 +494,8 @@ export interface CoverPageConfig {
   showDivider?: boolean;
   bgColor?: string;
   borderColor?: string;
+  coverImage?: string;
+  showTitlePageAfterCoverImage?: boolean;
 }
 
 export interface BookDesignConfig {

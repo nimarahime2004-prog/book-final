@@ -436,9 +436,10 @@ export function plainTextToHtml(plainText: string, originalHtml?: string): strin
           }
         }
       } else {
-        // Standard publication body paragraph with generous spacing for readability
-        const pContent = block.replace(/\n/g, '<br/>');
-        htmlParts.push(`<p style="line-height: 2.2; font-size: 12.5pt; text-align: justify; margin-bottom: 24px;">${pContent}</p>`);
+        // Standard publication body paragraphs split cleanly so line breaks never stretch under justify
+        for (const subLine of subLines) {
+          htmlParts.push(`<p style="line-height: 2.2; font-size: 12.5pt; margin-bottom: 24px;">${subLine}</p>`);
+        }
       }
     }
   }
@@ -480,6 +481,113 @@ export interface GroupedChapter {
   title: string;
   htmlContent: string;
   sections?: Array<{ id: string; html: string }>;
+}
+
+export function getDocxPageDimensions(trimSize?: string): {
+  widthTwips: number;
+  heightTwips: number;
+  widthPx: number;
+  heightPx: number;
+} {
+  switch (trimSize) {
+    case 'ruqai':
+      return { widthTwips: 8221, heightTwips: 12190, widthPx: 548, heightPx: 813 };
+    case 'vaziri':
+      return { widthTwips: 9922, heightTwips: 14175, widthPx: 661, heightPx: 945 };
+    case 'pocket':
+      return { widthTwips: 6520, heightTwips: 9355, widthPx: 435, heightPx: 624 };
+    case 'rahli':
+    default:
+      return { widthTwips: 11906, heightTwips: 16838, widthPx: 794, heightPx: 1123 };
+  }
+}
+
+/**
+ * Detects an explicit cover image or an image-only cover page at the very start of the book,
+ * returning the cover image data URL and cleaned chapters so it renders once as a full-page cover.
+ */
+export function extractLeadingCoverImageFromChapters(
+  chapters: GroupedChapter[],
+  explicitCoverImage?: string
+): { coverImageSrc: string; chapters: GroupedChapter[] } {
+  const manual = explicitCoverImage?.trim() || '';
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    return { coverImageSrc: manual, chapters: chapters || [] };
+  }
+
+  const firstCh = chapters[0];
+  const firstHtml =
+    Array.isArray(firstCh.sections) && firstCh.sections.length > 0
+      ? firstCh.sections[0].html
+      : firstCh.htmlContent || '';
+
+  const imgRegex = /<img\b[^>]*\bsrc=["'](data:image\/[^"']+)["'][^>]*>/i;
+  const firstImgMatch = imgRegex.exec(firstHtml);
+  const firstImgSrc = firstImgMatch ? firstImgMatch[1] : '';
+
+  const stripNonProse = (h: string) =>
+    h
+      .replace(/<figcaption[^>]*>[\s\S]*?<\/figcaption>/gi, ' ')
+      .replace(/<img[^>]*>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&\w+;/g, ' ')
+      .trim();
+
+  const wordsCount = stripNonProse(firstHtml).split(/\s+/).filter(Boolean).length;
+
+  const isLeadingCoverOnly = Boolean(firstImgSrc) && wordsCount <= 12;
+  const resolvedCover = manual || (isLeadingCoverOnly ? firstImgSrc : '');
+
+  const shouldStripFirstImg =
+    Boolean(firstImgSrc) &&
+    ((manual && firstImgSrc === manual && wordsCount <= 12) || (!manual && isLeadingCoverOnly));
+
+  if (!shouldStripFirstImg) {
+    return { coverImageSrc: resolvedCover, chapters };
+  }
+
+  const stripExactImage = (h: string) =>
+    h
+      .replace(/<figure[^>]*>[\s\S]*?<\/figure>/gi, (fig) =>
+        fig.includes(firstImgSrc) ? '' : fig
+      )
+      .replace(/<div[^>]*class=["'][^"']*book-illustration-wrap[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, (wrap) =>
+        wrap.includes(firstImgSrc) ? '' : wrap
+      )
+      .replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (tag, s) =>
+        s === firstImgSrc ? '' : tag
+      )
+      .trim();
+
+  const nextChapters = [...chapters];
+  if (Array.isArray(firstCh.sections) && firstCh.sections.length > 0) {
+    const cleanedSec0Html = stripExactImage(firstCh.sections[0].html);
+    const remainingSec0Words = stripNonProse(cleanedSec0Html).split(/\s+/).filter(Boolean).length;
+    const nextSections =
+      remainingSec0Words === 0 && !cleanedSec0Html.includes('<img')
+        ? firstCh.sections.slice(1)
+        : [{ ...firstCh.sections[0], html: cleanedSec0Html }, ...firstCh.sections.slice(1)];
+
+    if (nextSections.length === 0) {
+      nextChapters.shift();
+    } else {
+      nextChapters[0] = {
+        ...firstCh,
+        sections: nextSections,
+        htmlContent: firstCh.htmlContent ? stripExactImage(firstCh.htmlContent) : firstCh.htmlContent,
+      };
+    }
+  } else {
+    const cleanedHtml = stripExactImage(firstCh.htmlContent || '');
+    const remainingWords = stripNonProse(cleanedHtml).split(/\s+/).filter(Boolean).length;
+    if (remainingWords === 0 && !cleanedHtml.includes('<img')) {
+      nextChapters.shift();
+    } else {
+      nextChapters[0] = { ...firstCh, htmlContent: cleanedHtml };
+    }
+  }
+
+  return { coverImageSrc: resolvedCover, chapters: nextChapters };
 }
 
 /**
@@ -800,7 +908,55 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
   const footerText = showFooter ? footerParts.join(' • ') : '';
   const showPageNumbers = design.showPageNumbers !== false;
 
+  const rawChapters = groupChunksIntoChapters(project.chunks, project.designConfig?.excludedChunkIds);
+  const { coverImageSrc, chapters: groupedChapters } = extractLeadingCoverImageFromChapters(
+    rawChapters,
+    design.coverPage?.coverImage
+  );
+  const pageDims = getDocxPageDimensions(design.trimSize);
+
+  let coverImageSection: any = null;
+  if (coverImageSrc) {
+    const commaIdx = coverImageSrc.indexOf(',');
+    if (commaIdx !== -1) {
+      try {
+        const base64Data = coverImageSrc.slice(commaIdx + 1).replace(/\s+/g, '');
+        const coverBuf = base64ToUint8Array(base64Data);
+        if (coverBuf.length > 16) {
+          const isJpg = coverImageSrc.includes('image/jpeg') || coverImageSrc.includes('image/jpg');
+          const isGif = coverImageSrc.includes('image/gif');
+          coverImageSection = {
+            properties: {
+              page: {
+                size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
+                margin: { top: 0, bottom: 0, left: 0, right: 0 },
+              },
+            },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 0, after: 0 },
+                children: [
+                  new ImageRun({
+                    data: coverBuf,
+                    transformation: { width: pageDims.widthPx, height: pageDims.heightPx },
+                    type: isJpg ? 'jpg' : isGif ? 'gif' : 'png',
+                  } as any),
+                ],
+              }),
+            ],
+          };
+        }
+      } catch (coverErr) {
+        console.warn('Could not build full-page cover image section in client docx:', coverErr);
+      }
+    }
+  }
+
   const docChildren: ParagraphType[] = [];
+  const showTitlePage =
+    design.showCoverPage !== false &&
+    (!coverImageSrc || design.coverPage?.showTitlePageAfterCoverImage !== false);
 
   // Title Page (Cover / First Page) — auto-include Persian Title, English/Original Title, and Author
   const cover = design.coverPage;
@@ -826,9 +982,10 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
   const coverNote = cover?.note?.trim() || '';
   const coverShowMotif = cover?.showMotif !== false;
   const coverShowDivider = cover?.showDivider !== false;
-  const coverAlign = (cover?.layout === 'right_aligned' || cover?.layout === 'right') ? AlignmentType.RIGHT : AlignmentType.CENTER;
+  const coverAlign = (cover?.layout === 'right_aligned' || cover?.layout === 'right') ? AlignmentType.START : AlignmentType.CENTER;
 
-  if (coverShowMotif) {
+  if (showTitlePage) {
+    if (coverShowMotif) {
     docChildren.push(
       new Paragraph({
         alignment: coverAlign,
@@ -982,16 +1139,16 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
     );
   }
 
-  // Page break after title page
-  docChildren.push(
-    new Paragraph({
-      pageBreakBefore: true,
-      spacing: { before: 400 },
-    })
-  );
+    // Page break after title page
+    docChildren.push(
+      new Paragraph({
+        pageBreakBefore: true,
+        spacing: { before: 400 },
+      })
+    );
+  }
 
   // Chapters & paragraphs grouped seamlessly by genuine chapter
-  const groupedChapters = groupChunksIntoChapters(project.chunks, project.designConfig?.excludedChunkIds);
 
   for (let chIdx = 0; chIdx < groupedChapters.length; chIdx++) {
     const ch = groupedChapters[chIdx];
@@ -1112,7 +1269,7 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
         docChildren.push(
           new Paragraph({
             heading: HeadingLevel.HEADING_1,
-            alignment: AlignmentType.RIGHT,
+            alignment: AlignmentType.CENTER,
             spacing: { before: 500, after: 300 },
             bidirectional: true,
             children: [
@@ -1132,7 +1289,7 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
         docChildren.push(
           new Paragraph({
             heading: HeadingLevel.HEADING_2,
-            alignment: AlignmentType.RIGHT,
+            alignment: AlignmentType.START,
             spacing: { before: 400, after: 200 },
             bidirectional: true,
             children: [
@@ -1151,7 +1308,7 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
         docChildren.push(
           new Paragraph({
             heading: HeadingLevel.HEADING_3,
-            alignment: AlignmentType.RIGHT,
+            alignment: AlignmentType.START,
             spacing: { before: 300, after: 150 },
             bidirectional: true,
             children: [
@@ -1169,7 +1326,7 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
       } else if (tag === 'blockquote') {
         docChildren.push(
           new Paragraph({
-            alignment: AlignmentType.RIGHT,
+            alignment: AlignmentType.START,
             spacing: { before: 240, after: 240 },
             indent: { right: 720 },
             bidirectional: true,
@@ -1200,22 +1357,29 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
           })
         );
       } else {
-        // Standard Persian Paragraph with natural RTL alignment (prevents ugly word gaps from justified in Word)
-        const paraAlignment = design.textAlignment === 'both' ? AlignmentType.BOTH : AlignmentType.RIGHT;
-        docChildren.push(
-          new Paragraph({
-            alignment: paraAlignment,
-            spacing: { line: pLineSpacing, before: pSpacingBefore, after: pSpacingAfter },
-            bidirectional: true,
-            children: parseHtmlToTextRuns(innerHtml, fontFamily, TextRun),
-          })
-        );
+        // Justified body paragraphs (last line automatically right-aligned in Word BOTH; split <br/> so lines before break never stretch)
+        const paraAlignment = design.textAlignment === 'right' ? AlignmentType.START : AlignmentType.BOTH;
+        const subParas = innerHtml
+          .split(/<br\s*\/?>/gi)
+          .map(s => s.trim())
+          .filter(s => s.replace(/<[^>]+>/g, '').trim().length > 0);
+        const partsToEmit = subParas.length > 0 ? subParas : [innerHtml];
+        for (const subHtml of partsToEmit) {
+          docChildren.push(
+            new Paragraph({
+              alignment: paraAlignment,
+              spacing: { line: pLineSpacing, before: pSpacingBefore, after: pSpacingAfter },
+              bidirectional: true,
+              children: parseHtmlToTextRuns(subHtml, fontFamily, TextRun),
+            })
+          );
+        }
       }
     }
 
     if (!foundAny) {
       const lines = html.replace(/<[^>]+>/g, '').split('\n').map(l => l.trim()).filter(Boolean);
-      const paraAlignment = design.textAlignment === 'both' ? AlignmentType.BOTH : AlignmentType.RIGHT;
+      const paraAlignment = design.textAlignment === 'right' ? AlignmentType.START : AlignmentType.BOTH;
       lines.forEach(line => {
         docChildren.push(
           new Paragraph({
@@ -1250,7 +1414,7 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
             color: textColor,
           },
           paragraph: {
-            alignment: AlignmentType.RIGHT,
+            alignment: AlignmentType.START,
             spacing: { line: pLineSpacing, after: pSpacingAfter },
           },
         },
@@ -1260,10 +1424,12 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
       color: pageBgColor,
     },
     sections: [
+      ...(coverImageSection ? [coverImageSection] : []),
       {
         properties: {
-          titlePage: design.showCoverPage !== false,
+          titlePage: showTitlePage,
           page: {
+            size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
             margin: {
               top: 1440,
               bottom: 1440,
@@ -1552,7 +1718,12 @@ export function downloadWordHtml(project: BookProject) {
       ? '16px'
       : '24px';
 
-  const groupedChapters = groupChunksIntoChapters(project.chunks, project.designConfig?.excludedChunkIds);
+  const rawHtmlChapters = groupChunksIntoChapters(project.chunks, project.designConfig?.excludedChunkIds);
+  const { coverImageSrc: wordCoverImg, chapters: groupedChapters } = extractLeadingCoverImageFromChapters(
+    rawHtmlChapters,
+    design.coverPage?.coverImage
+  );
+  const isWordJustified = design.textAlignment !== 'right';
 
   const chaptersHtml = groupedChapters
     .map((ch, idx) => `
@@ -1574,7 +1745,8 @@ export function downloadWordHtml(project: BookProject) {
   const coverMainTitle = design.coverPage?.title?.trim() || project.title?.trim() || project.originalTitle?.trim() || 'کتاب ترجمه شده';
   const rawOrigTitle = project.originalTitle?.trim() || '';
   const coverSubTitle = design.coverPage?.subtitle?.trim() || (rawOrigTitle && rawOrigTitle !== coverMainTitle && rawOrigTitle !== 'Untitled Book' && rawOrigTitle !== 'New Book' ? rawOrigTitle : '');
-  const coverAuthorName = design.coverPage?.author?.trim() || project.author?.trim() || '';
+  const isLatinWordSub = /[A-Za-z]/.test(coverSubTitle) && !/[\u0600-\u06FF]/.test(coverSubTitle);
+  const coverAuthorName = design.coverPage?.author?.trim() || (project.author && project.author !== 'نامشخص' ? project.author.trim() : '');
   const rawTrans = project.translator?.trim() || '';
   const coverTranslatorName = design.coverPage?.translator?.trim() || (rawTrans && rawTrans !== 'سامانه هوشمند ترجمه کتاب' && rawTrans !== 'سامانه ترجمه' ? rawTrans : '');
 
@@ -1609,10 +1781,10 @@ export function downloadWordHtml(project: BookProject) {
         mso-bidi-font-family: '${fontFamily}';
         mso-ascii-font-family: '${fontFamily}';
       }
-      h1 { color: ${headingColor}; font-size: 22pt; margin-bottom: 20px; text-align: right; font-weight: bold; }
+      h1 { color: ${headingColor}; font-size: 22pt; margin-bottom: 20px; text-align: center; font-weight: bold; }
       h2 { color: ${h2Color}; font-size: 17pt; margin-top: 24px; margin-bottom: 12px; text-align: right; font-weight: bold; }
       h3 { color: ${h3Color}; font-size: 14pt; margin-top: 18px; margin-bottom: 10px; text-align: right; font-weight: bold; }
-      p { line-height: 2.0; font-size: 12.5pt; text-align: right; margin-bottom: ${pMarginBottom}; text-justify: none; }
+      p { line-height: 2.0; font-size: 12.5pt; text-align: ${isWordJustified ? 'justify' : 'right'}; text-align-last: right; margin-bottom: ${pMarginBottom}; }
       blockquote { border-right: 4px solid ${h2Color}; padding: 12px 18px; margin: 18px 0; background: #f7fafc; color: #4a5568; font-style: italic; }
       span.highlight { color: inherit; font-weight: 600; }
       img, .book-embedded-image { max-width: 85%; height: auto; display: block; margin: 18px auto; border-radius: 8px; }
@@ -1620,11 +1792,12 @@ export function downloadWordHtml(project: BookProject) {
     </style>
   </head>
   <body>
-    <div style="text-align: center; margin-top: 80px; margin-bottom: 100px;">
+    ${wordCoverImg ? `<div style="text-align: center; page-break-after: always; margin: 0;"><img src="${wordCoverImg}" style="width: 100%; max-width: 100%; height: auto; margin: 0; border-radius: 0;" /></div>` : ''}
+    <div style="text-align: center; margin-top: 80px; margin-bottom: 100px; page-break-after: always;">
       <h1 style="text-align: center;">${coverMainTitle}</h1>
-      ${coverSubTitle ? `<p dir="auto" style="text-align: center; font-size: 14pt; color: #64748b;">${coverSubTitle}</p>` : ''}
-      ${coverAuthorName ? `<p style="text-align: center; font-size: 14pt; color: #4a5568;">نویسنده: ${coverAuthorName}</p>` : ''}
-      ${coverTranslatorName ? `<p style="text-align: center; font-size: 12pt; color: ${footerColor}; font-style: italic;">مترجم: ${coverTranslatorName}</p>` : ''}
+      ${coverSubTitle ? `<p dir="${isLatinWordSub ? 'ltr' : 'rtl'}" style="text-align: center; text-align-last: center; font-size: 14pt; color: #64748b;">${coverSubTitle}</p>` : ''}
+      ${coverAuthorName ? `<p style="text-align: center; text-align-last: center; font-size: 14pt; color: #4a5568;">نویسنده: ${coverAuthorName}</p>` : ''}
+      ${coverTranslatorName ? `<p style="text-align: center; text-align-last: center; font-size: 12pt; color: ${footerColor}; font-style: italic;">مترجم: ${coverTranslatorName}</p>` : ''}
     </div>
     ${chaptersHtml}
   </body>
@@ -1642,7 +1815,17 @@ export function downloadWordHtml(project: BookProject) {
 }
 
 export function downloadStyledHtml(project: BookProject) {
-  const groupedChapters = groupChunksIntoChapters(project.chunks, project.designConfig?.excludedChunkIds);
+  const design: BookDesignConfig = {
+    ...DEFAULT_DESIGN_CONFIG,
+    ...(project.designConfig || {}),
+  };
+  const theme = BOOK_THEMES[design.themeId] || BOOK_THEMES.spiritual;
+  const pageBg = design.customColors?.pageBgColor || theme.pageBgColor || '#ffffff';
+  const rawHtmlChapters = groupChunksIntoChapters(project.chunks, project.designConfig?.excludedChunkIds);
+  const { coverImageSrc, chapters: groupedChapters } = extractLeadingCoverImageFromChapters(
+    rawHtmlChapters,
+    design.coverPage?.coverImage
+  );
   const content = groupedChapters
     .map(ch => `
       <section class="chapter-section" style="margin-bottom: 50px; border-bottom: 1px solid #e2e8f0; padding-bottom: 30px;">
@@ -1655,6 +1838,7 @@ export function downloadStyledHtml(project: BookProject) {
   const mainTitle = project.title?.trim() || project.originalTitle?.trim() || 'کتاب ترجمه شده';
   const rawOrigTitle = project.originalTitle?.trim() || '';
   const subTitle = rawOrigTitle && rawOrigTitle !== mainTitle && rawOrigTitle !== 'Untitled Book' && rawOrigTitle !== 'New Book' ? rawOrigTitle : '';
+  const isLatinSub = /[A-Za-z]/.test(subTitle) && !/[\u0600-\u06FF]/.test(subTitle);
   const rawTrans = project.translator?.trim() || '';
   const cleanTranslator = rawTrans && rawTrans !== 'سامانه هوشمند ترجمه کتاب' && rawTrans !== 'سامانه ترجمه' ? rawTrans : '';
 
@@ -1668,7 +1852,7 @@ export function downloadStyledHtml(project: BookProject) {
       font-family: 'Vazirmatn', sans-serif;
       direction: rtl;
       text-align: right;
-      background: #f8fafc;
+      background: ${pageBg};
       color: #1e293b;
       margin: 0;
       padding: 40px 20px;
@@ -1676,7 +1860,7 @@ export function downloadStyledHtml(project: BookProject) {
     .book-container {
       max-width: 820px;
       margin: 0 auto;
-      background: #ffffff;
+      background: ${pageBg};
       padding: 60px 50px;
       border-radius: 12px;
       box-shadow: 0 4px 20px rgba(0,0,0,0.06);
@@ -1687,20 +1871,21 @@ export function downloadStyledHtml(project: BookProject) {
       padding-bottom: 40px;
       margin-bottom: 50px;
     }
-    h1 { color: #1a365d; font-size: 26pt; margin-bottom: 15px; }
-    h2 { color: #2b6cb0; font-size: 18pt; margin-top: 25px; margin-bottom: 12px; }
-    h3 { color: #2c5282; font-size: 14pt; margin-top: 15px; margin-bottom: 8px; }
-    p { line-height: 1.95; font-size: 12.5pt; text-align: justify; margin-bottom: 16px; color: #334155; }
+    h1 { color: #1a365d; font-size: 26pt; margin-bottom: 15px; text-align: center; }
+    h2 { color: #2b6cb0; font-size: 18pt; margin-top: 25px; margin-bottom: 12px; text-align: right; }
+    h3 { color: #2c5282; font-size: 14pt; margin-top: 15px; margin-bottom: 8px; text-align: right; }
+    p { line-height: 1.95; font-size: 12.5pt; text-align: ${design.textAlignment === 'right' ? 'right' : 'justify'}; text-align-last: right; margin-bottom: 16px; color: #334155; }
     blockquote { border-right: 4px solid #3182ce; padding: 12px 20px; margin: 18px 0; background: #f0f7ff; color: #1e293b; font-style: italic; border-radius: 0 8px 8px 0; }
   </style>
 </head>
 <body>
   <div class="book-container">
+    ${coverImageSrc ? `<div style="margin-bottom: 36px; text-align: center;"><img src="${coverImageSrc}" style="width: 100%; height: auto; border-radius: 8px; display: block;" /></div>` : ''}
     <div class="book-header">
       <h1>${mainTitle}</h1>
-      ${subTitle ? `<p dir="auto" style="font-size: 15px; color: #64748b; text-align: center; margin: 6px 0;">${subTitle}</p>` : ''}
-      ${project.author ? `<p style="font-size: 16px; color: #64748b; text-align: center; margin: 8px 0;">نویسنده: ${project.author}</p>` : ''}
-      ${cleanTranslator ? `<p style="font-size: 14px; color: #94a3b8; font-style: italic; text-align: center; margin: 5px 0;">مترجم: ${cleanTranslator}</p>` : ''}
+      ${subTitle ? `<p dir="${isLatinSub ? 'ltr' : 'rtl'}" style="font-size: 15px; color: #64748b; text-align: center; text-align-last: center; margin: 6px 0;">${subTitle}</p>` : ''}
+      ${project.author && project.author !== 'نامشخص' ? `<p style="font-size: 16px; color: #64748b; text-align: center; text-align-last: center; margin: 8px 0;">نویسنده: ${project.author}</p>` : ''}
+      ${cleanTranslator ? `<p style="font-size: 14px; color: #94a3b8; font-style: italic; text-align: center; text-align-last: center; margin: 5px 0;">مترجم: ${cleanTranslator}</p>` : ''}
     </div>
     <div class="book-content">
       ${content}

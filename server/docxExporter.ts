@@ -270,7 +270,17 @@ function extractHtmlBlocks(html: string): ParsedHtmlBlock[] {
       else if (tag === 'h2') blocks.push({ kind: 'h2', innerHtml: cleanedInner });
       else if (tag === 'h3') blocks.push({ kind: 'h3', innerHtml: cleanedInner });
       else if (tag === 'blockquote') blocks.push({ kind: 'blockquote', innerHtml: cleanedInner });
-      else blocks.push({ kind: 'p', innerHtml: cleanedInner });
+      else {
+        const subParas = cleanedInner
+          .split(/<br\s*\/?>/gi)
+          .map(s => s.trim())
+          .filter(s => decodeHtmlEntities(s.replace(/<[^>]+>/g, '')).trim().length > 0);
+        if (subParas.length > 1) {
+          for (const sp of subParas) blocks.push({ kind: 'p', innerHtml: sp });
+        } else {
+          blocks.push({ kind: 'p', innerHtml: cleanedInner });
+        }
+      }
     } else if (match[5]) {
       blocks.push({ kind: 'img', imageDataUrl: match[5] });
     }
@@ -287,6 +297,80 @@ function extractHtmlBlocks(html: string): ParsedHtmlBlock[] {
   }
 
   return blocks;
+}
+
+function getServerDocxPageDimensions(trimSize?: string): {
+  widthTwips: number;
+  heightTwips: number;
+  widthPx: number;
+  heightPx: number;
+} {
+  switch (trimSize) {
+    case 'ruqai':
+      return { widthTwips: 8221, heightTwips: 12190, widthPx: 548, heightPx: 813 };
+    case 'vaziri':
+      return { widthTwips: 9922, heightTwips: 14175, widthPx: 661, heightPx: 945 };
+    case 'pocket':
+      return { widthTwips: 6520, heightTwips: 9355, widthPx: 435, heightPx: 624 };
+    case 'rahli':
+    default:
+      return { widthTwips: 11906, heightTwips: 16838, widthPx: 794, heightPx: 1123 };
+  }
+}
+
+function detectAndStripLeadingCoverImage(
+  chapters: Array<{ title: string; chunkHtmls: string[] }>,
+  explicitCoverImage?: string
+): { coverImageSrc: string; chapters: Array<{ title: string; chunkHtmls: string[] }> } {
+  const manual = explicitCoverImage?.trim() || '';
+  if (!Array.isArray(chapters) || chapters.length === 0 || !chapters[0].chunkHtmls?.length) {
+    return { coverImageSrc: manual, chapters };
+  }
+
+  const firstHtml = chapters[0].chunkHtmls[0] || '';
+  const imgMatch = /<img\b[^>]*\bsrc=["'](data:image\/[^"']+)["'][^>]*>/i.exec(firstHtml);
+  const firstImgSrc = imgMatch ? imgMatch[1] : '';
+
+  const countWords = (h: string) =>
+    decodeHtmlEntities(
+      h
+        .replace(/<figcaption[^>]*>[\s\S]*?<\/figcaption>/gi, ' ')
+        .replace(/<img[^>]*>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+    )
+      .split(/\s+/)
+      .filter(Boolean).length;
+
+  const wordsCount = countWords(firstHtml);
+  const isLeadingCoverOnly = Boolean(firstImgSrc) && wordsCount <= 12;
+  const resolvedCover = manual || (isLeadingCoverOnly ? firstImgSrc : '');
+
+  const shouldStrip =
+    Boolean(firstImgSrc) &&
+    ((manual && firstImgSrc === manual && wordsCount <= 12) || (!manual && isLeadingCoverOnly));
+
+  if (!shouldStrip) return { coverImageSrc: resolvedCover, chapters };
+
+  const cleanedHtml = firstHtml
+    .replace(/<figure[^>]*>[\s\S]*?<\/figure>/gi, (fig) => (fig.includes(firstImgSrc) ? '' : fig))
+    .replace(/<div[^>]*class=["'][^"']*book-illustration-wrap[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, (w) =>
+      w.includes(firstImgSrc) ? '' : w
+    )
+    .replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (tag, s) => (s === firstImgSrc ? '' : tag))
+    .trim();
+
+  const remainingWords = countWords(cleanedHtml);
+  const nextChapters = chapters.map(ch => ({ ...ch, chunkHtmls: [...ch.chunkHtmls] }));
+  if (remainingWords === 0 && !cleanedHtml.includes('<img')) {
+    nextChapters[0].chunkHtmls.shift();
+    if (nextChapters[0].chunkHtmls.length === 0) {
+      nextChapters.shift();
+    }
+  } else {
+    nextChapters[0].chunkHtmls[0] = cleanedHtml;
+  }
+
+  return { coverImageSrc: resolvedCover, chapters: nextChapters };
 }
 
 export async function handleExportDocxRequest(req: express.Request, res: express.Response) {
@@ -527,11 +611,92 @@ export async function handleExportDocxRequest(req: express.Request, res: express
       return runs;
     };
 
+    const { coverImageSrc, chapters: effectiveChapterSources } = detectAndStripLeadingCoverImage(
+      chapterSources,
+      design.coverPage?.coverImage
+    );
+    chapterSources = effectiveChapterSources;
+    const pageDims = getServerDocxPageDimensions(design.trimSize);
+
+    let coverImageSection: any = null;
+    if (coverImageSrc) {
+      const normCover = await normalizeImageBufferForDocx(coverImageSrc);
+      if (normCover) {
+        try {
+          const origMeta = getImageDimensions(normCover.buffer);
+          const imgRatio = origMeta.width / Math.max(1, origMeta.height);
+          const pageRatio = pageDims.widthPx / pageDims.heightPx;
+          const fitMode = imgRatio / pageRatio >= 0.65 && imgRatio / pageRatio <= 1.45 ? 'cover' : 'contain';
+          const bgRgb = {
+            r: parseInt(pageBgColor.slice(0, 2), 16) || 255,
+            g: parseInt(pageBgColor.slice(2, 4), 16) || 255,
+            b: parseInt(pageBgColor.slice(4, 6), 16) || 255,
+            alpha: 1,
+          };
+          const fullCoverBuf = await sharp(normCover.buffer)
+            .resize(pageDims.widthPx * 2, pageDims.heightPx * 2, {
+              fit: fitMode,
+              position: 'center',
+              background: bgRgb,
+            })
+            .jpeg({ quality: 90 })
+            .toBuffer();
+
+          coverImageSection = {
+            properties: {
+              page: {
+                size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
+                margin: { top: 0, bottom: 0, left: 0, right: 0 },
+              },
+            },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 0, after: 0 },
+                children: [
+                  new ImageRun({
+                    data: fullCoverBuf,
+                    transformation: { width: pageDims.widthPx, height: pageDims.heightPx },
+                    type: 'jpg',
+                  } as any),
+                ],
+              }),
+            ],
+          };
+        } catch {
+          coverImageSection = {
+            properties: {
+              page: {
+                size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
+                margin: { top: 0, bottom: 0, left: 0, right: 0 },
+              },
+            },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 0, after: 0 },
+                children: [
+                  new ImageRun({
+                    data: normCover.buffer,
+                    transformation: { width: pageDims.widthPx, height: pageDims.heightPx },
+                    type: normCover.type,
+                  } as any),
+                ],
+              }),
+            ],
+          };
+        }
+      }
+    }
+
     const docChildren: any[] = [];
     const cleanTitle = rawTitle || 'کتاب ترجمه شده';
+    const showTitlePage =
+      design.showCoverPage !== false &&
+      (!coverImageSrc || design.coverPage?.showTitlePageAfterCoverImage !== false);
 
     // Cover / Title Page (if enabled) — auto-include Persian Title, English/Original Title, and Author
-    if (design.showCoverPage !== false) {
+    if (showTitlePage) {
       const cover = design.coverPage || {};
       const coverTitle = cover.title?.trim() || cleanTitle;
       const coverTitleSize = Math.round((cover.titleSize || 28) * 2);
@@ -546,7 +711,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
       const coverSubtitle = cover.subtitle?.trim() || cleanOrigTitle;
       const coverSubtitleSize = Math.round((cover.subtitleSize || 14) * 2);
       const coverSubtitleColor = normalizeHex(cover.subtitleColor, '64748B');
-      const cleanAuthor = rawAuthor && rawAuthor !== 'نامشخص' ? rawAuthor : rawAuthor;
+      const cleanAuthor = rawAuthor && rawAuthor !== 'نامشخص' ? rawAuthor : '';
       const coverAuthor = cover.author?.trim() || cleanAuthor || '';
       const coverAuthorSize = Math.round((cover.authorSize || 14) * 2);
       const coverAuthorColor = normalizeHex(cover.authorColor, '4A5568');
@@ -559,7 +724,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
       const coverNote = (cover.note || cover.editionYear || '').trim();
       const coverShowMotif = cover.showMotif !== false;
       const coverShowDivider = cover.showDivider !== false;
-      const coverAlign = cover.layout === 'right_aligned' || cover.layout === 'right' ? AlignmentType.RIGHT : AlignmentType.CENTER;
+      const coverAlign = cover.layout === 'right_aligned' || cover.layout === 'right' ? AlignmentType.START : AlignmentType.CENTER;
 
       if (coverShowMotif) {
         docChildren.push(
@@ -608,7 +773,9 @@ export async function handleExportDocxRequest(req: express.Request, res: express
             children: [
               new TextRun({
                 text: coverSubtitle,
-                font: fontDef,
+                font: isLatinSubtitle
+                  ? { name: 'Georgia', ascii: 'Georgia', hAnsi: 'Georgia', cs: fontDef.cs }
+                  : fontDef,
                 size: coverSubtitleSize,
                 color: coverSubtitleColor,
                 rightToLeft: !isLatinSubtitle,
@@ -718,7 +885,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
       docChildren.push(new Paragraph({ pageBreakBefore: true, spacing: { before: 300 } }));
     }
 
-    const paraAlignment = design.textAlignment === 'both' ? AlignmentType.BOTH : AlignmentType.RIGHT;
+    const paraAlignment = design.textAlignment === 'right' ? AlignmentType.START : AlignmentType.BOTH;
     let processedChunkCounter = 0;
 
     for (let chIdx = 0; chIdx < chapterSources.length; chIdx++) {
@@ -749,7 +916,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
         docChildren.push(
           new Paragraph({
             heading: HeadingLevel.HEADING_1,
-            alignment: AlignmentType.RIGHT,
+            alignment: AlignmentType.CENTER,
             spacing: { before: 460, after: 280 },
             bidirectional: true,
             children: [
@@ -823,7 +990,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
             docChildren.push(
               new Paragraph({
                 heading: HeadingLevel.HEADING_1,
-                alignment: AlignmentType.RIGHT,
+                alignment: AlignmentType.CENTER,
                 spacing: { before: 480, after: 260 },
                 bidirectional: true,
                 children: [
@@ -842,7 +1009,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
             docChildren.push(
               new Paragraph({
                 heading: HeadingLevel.HEADING_2,
-                alignment: AlignmentType.RIGHT,
+                alignment: AlignmentType.START,
                 spacing: { before: 380, after: 180 },
                 bidirectional: true,
                 children: [
@@ -861,7 +1028,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
             docChildren.push(
               new Paragraph({
                 heading: HeadingLevel.HEADING_3,
-                alignment: AlignmentType.RIGHT,
+                alignment: AlignmentType.START,
                 spacing: { before: 280, after: 140 },
                 bidirectional: true,
                 children: [
@@ -879,7 +1046,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
           } else if (blk.kind === 'blockquote') {
             docChildren.push(
               new Paragraph({
-                alignment: AlignmentType.RIGHT,
+                alignment: AlignmentType.START,
                 spacing: { before: 220, after: 220 },
                 indent: { right: 640 },
                 bidirectional: true,
@@ -908,7 +1075,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
           } else if (blk.kind === 'footnote') {
             docChildren.push(
               new Paragraph({
-                alignment: AlignmentType.RIGHT,
+                alignment: AlignmentType.START,
                 spacing: { before: 140, after: 140, line: 340 },
                 bidirectional: true,
                 border: {
@@ -947,7 +1114,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
               color: textColor,
             },
             paragraph: {
-              alignment: paraAlignment,
+              alignment: AlignmentType.START,
               spacing: { line: pLineSpacing, after: pSpacingAfter },
             },
           },
@@ -957,10 +1124,12 @@ export async function handleExportDocxRequest(req: express.Request, res: express
         color: pageBgColor,
       },
       sections: [
+        ...(coverImageSection ? [coverImageSection] : []),
         {
           properties: {
-            titlePage: design.showCoverPage !== false,
+            titlePage: showTitlePage,
             page: {
+              size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
               margin: {
                 top: marginTwips,
                 bottom: marginTwips,

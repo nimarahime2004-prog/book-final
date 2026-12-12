@@ -29,11 +29,25 @@ import {
   ChevronDown,
   ChevronUp,
   Link2Off,
-  Search
+  Search,
+  Lock,
+  Image as ImageIcon,
+  RotateCcw
 } from 'lucide-react';
 import { BookProject, BookDesignConfig, BookThemeId, BorderStyleId, BackgroundPatternId, CustomColorPalette } from '../types.ts';
-import { BOOK_THEMES, BORDER_STYLES, BACKGROUND_PATTERNS, DEFAULT_DESIGN_CONFIG, BOOK_TRIM_SIZES } from '../constants/themes.ts';
-import { downloadDocx, downloadWordHtml, downloadStyledHtml, downloadPlainText, cleanChapterTitle, isReferenceOrBibliographyChunk, stripBookUrls } from '../utils/exporter.ts';
+import { BOOK_THEMES, BORDER_STYLES, BACKGROUND_PATTERNS, DEFAULT_DESIGN_CONFIG, BOOK_TRIM_SIZES, PAGE_BACKGROUND_PRESETS } from '../constants/themes.ts';
+import {
+  downloadDocx,
+  downloadWordHtml,
+  downloadStyledHtml,
+  downloadPlainText,
+  cleanChapterTitle,
+  isReferenceOrBibliographyChunk,
+  stripBookUrls,
+  groupChunksIntoChapters,
+  extractLeadingCoverImageFromChapters,
+} from '../utils/exporter.ts';
+import { downloadProtectedPdf, type ProtectedPdfProgress } from '../utils/protectedPdfExporter.ts';
 
 interface ExportDesignModalProps {
   isOpen: boolean;
@@ -56,14 +70,34 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
   onUpdateProject,
   onDeleteChunk,
 }) => {
-  // Load saved global default if project does not have one
+  // Load saved global default (excluding per-book identity fields like title/subtitle/author/coverImage)
   const getInitialConfig = (): BookDesignConfig => {
     if (project.designConfig) return project.designConfig;
     try {
       const saved = localStorage.getItem(STORAGE_GLOBAL_DESIGN);
       if (saved) {
         const parsed = JSON.parse(saved);
-        return { ...DEFAULT_DESIGN_CONFIG, ...parsed };
+        const safeCover = parsed.coverPage
+          ? {
+              layout: parsed.coverPage.layout,
+              titleSize: parsed.coverPage.titleSize,
+              titleColor: parsed.coverPage.titleColor,
+              subtitleSize: parsed.coverPage.subtitleSize,
+              subtitleColor: parsed.coverPage.subtitleColor,
+              authorSize: parsed.coverPage.authorSize,
+              authorColor: parsed.coverPage.authorColor,
+              publisher: parsed.coverPage.publisher,
+              showMotif: parsed.coverPage.showMotif,
+              showDivider: parsed.coverPage.showDivider,
+              showTitlePageAfterCoverImage: parsed.coverPage.showTitlePageAfterCoverImage,
+            }
+          : undefined;
+        return {
+          ...DEFAULT_DESIGN_CONFIG,
+          ...parsed,
+          excludedChunkIds: [],
+          coverPage: { ...DEFAULT_DESIGN_CONFIG.coverPage, ...(safeCover || {}) },
+        };
       }
     } catch (e) {
       // ignore
@@ -97,7 +131,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
   const [pageMargin, setPageMargin] = useState<'compact' | 'normal' | 'generous'>(initialConfig.pageMargin || 'normal');
   const [topMargin, setTopMargin] = useState<BookDesignConfig['topMargin']>(initialConfig.topMargin || 'normal');
   const [trimSize, setTrimSize] = useState<'ruqai' | 'vaziri' | 'rahli' | 'pocket'>(initialConfig.trimSize || 'ruqai');
-  const [textAlignment, setTextAlignment] = useState<'right' | 'both'>(initialConfig.textAlignment || 'right');
+  const [textAlignment, setTextAlignment] = useState<'right' | 'both'>(initialConfig.textAlignment || 'both');
   const [customColors, setCustomColors] = useState<CustomColorPalette>(initialConfig.customColors || {});
 
   // Dynamic Heading Sizes across the whole book (سرتیترها و تیترها)
@@ -115,11 +149,19 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
     return 'framed_spiritual';
   };
 
+  const validOriginalTitle =
+    project.originalTitle &&
+    project.originalTitle !== 'Untitled Book' &&
+    project.originalTitle !== 'New Book' &&
+    project.originalTitle.trim() !== (project.title || '').trim()
+      ? project.originalTitle.trim()
+      : '';
+
   const [coverLayout, setCoverLayout] = useState<'classic_centered' | 'modern_minimal' | 'framed_spiritual' | 'right_aligned'>(
     normalizeCoverLayout(initialConfig.coverPage?.layout)
   );
   const [coverTitle, setCoverTitle] = useState(
-    initialConfig.coverPage?.title ?? (project.title || project.originalTitle || '')
+    initialConfig.coverPage?.title?.trim() || project.title || project.originalTitle || ''
   );
   const [coverTitleSize, setCoverTitleSize] = useState<number>(
     initialConfig.coverPage?.titleSize || 28
@@ -128,13 +170,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
     initialConfig.coverPage?.titleColor || ''
   );
   const [coverSubtitle, setCoverSubtitle] = useState(
-    initialConfig.coverPage?.subtitle ??
-      (project.originalTitle &&
-      project.originalTitle !== 'Untitled Book' &&
-      project.originalTitle !== 'New Book' &&
-      project.originalTitle !== project.title
-        ? project.originalTitle
-        : '')
+    initialConfig.coverPage?.subtitle?.trim() || validOriginalTitle
   );
   const [coverSubtitleSize, setCoverSubtitleSize] = useState<number>(
     initialConfig.coverPage?.subtitleSize || 14
@@ -143,7 +179,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
     initialConfig.coverPage?.subtitleColor || ''
   );
   const [coverAuthor, setCoverAuthor] = useState(
-    initialConfig.coverPage?.author ??
+    initialConfig.coverPage?.author?.trim() ||
       (project.author && project.author !== 'نامشخص' ? project.author : '')
   );
   const [coverAuthorSize, setCoverAuthorSize] = useState<number>(
@@ -153,7 +189,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
     initialConfig.coverPage?.authorColor || ''
   );
   const [coverTranslator, setCoverTranslator] = useState(
-    initialConfig.coverPage?.translator ??
+    initialConfig.coverPage?.translator?.trim() ||
       (project.translator &&
       project.translator !== 'سامانه هوشمند ترجمه کتاب' &&
       project.translator !== 'سامانه ترجمه'
@@ -172,9 +208,16 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
   const [coverShowDivider, setCoverShowDivider] = useState(
     initialConfig.coverPage?.showDivider ?? true
   );
+  const [coverImage, setCoverImage] = useState(
+    initialConfig.coverPage?.coverImage || ''
+  );
+  const [showTitlePageAfterCoverImage, setShowTitlePageAfterCoverImage] = useState(
+    initialConfig.coverPage?.showTitlePageAfterCoverImage ?? true
+  );
 
   // Preview Mode Switcher ('body' = pages of the book, 'cover' = page 1 title/cover)
   const [previewMode, setPreviewMode] = useState<'body' | 'cover'>('body');
+  const [coverPreviewSubMode, setCoverPreviewSubMode] = useState<'image' | 'title'>('image');
 
   // Excluded pages from export (combining config.excludedChunkIds and individual chunk isExcludedFromBook)
   const [excludedChunkIds, setExcludedChunkIds] = useState<string[]>(() => {
@@ -195,6 +238,8 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
 
   const [activeTab, setActiveTab] = useState<'themes' | 'cover' | 'colors' | 'headers' | 'typography' | 'pages'>('themes');
   const [isExportingDocx, setIsExportingDocx] = useState(false);
+  const [isExportingProtectedPdf, setIsExportingProtectedPdf] = useState(false);
+  const [protectedPdfProgress, setProtectedPdfProgress] = useState<ProtectedPdfProgress | null>(null);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [bannerStatus, setBannerStatus] = useState<'info' | 'success' | 'error'>('success');
   const [isFullScreenPreview, setIsFullScreenPreview] = useState(false);
@@ -203,6 +248,23 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
   const [usePageRange, setUsePageRange] = useState(false);
   const [rangeStart, setRangeStart] = useState<number>(1);
   const [rangeEnd, setRangeEnd] = useState<number>(Math.min(100, totalBookChunks || 100));
+
+  const detectedCoverInfo = React.useMemo(() => {
+    const chs = groupChunksIntoChapters(project.chunks || [], excludedChunkIds);
+    const { coverImageSrc } = extractLeadingCoverImageFromChapters(chs, coverImage);
+    let firstBookImg = '';
+    for (const ch of project.chunks || []) {
+      const m = /<img\b[^>]*\bsrc=["'](data:image\/[^"']+)["'][^>]*>/i.exec(ch.translatedHtml || '');
+      if (m?.[1]) {
+        firstBookImg = m[1];
+        break;
+      }
+    }
+    return {
+      effectiveCoverImage: coverImageSrc,
+      firstBookImg,
+    };
+  }, [project.chunks, excludedChunkIds, coverImage]);
 
   if (!isOpen) return null;
 
@@ -251,6 +313,8 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
       note: coverNote,
       showMotif: coverShowMotif,
       showDivider: coverShowDivider,
+      coverImage: coverImage || undefined,
+      showTitlePageAfterCoverImage,
     },
   };
 
@@ -367,8 +431,26 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
 
   const handleSaveAsDefault = () => {
     try {
-      localStorage.setItem(STORAGE_GLOBAL_DESIGN, JSON.stringify(currentConfig));
-      setSavedBanner('این تنظیمات هدر، فوتر و تم به عنوان پیش‌فرض تمام کتاب‌های شما ذخیره شد.');
+      const globalTemplate: BookDesignConfig = {
+        ...currentConfig,
+        excludedChunkIds: [],
+        coverPage: {
+          layout: coverLayout,
+          titleSize: coverTitleSize,
+          titleColor: coverTitleColor || undefined,
+          subtitleSize: coverSubtitleSize,
+          subtitleColor: coverSubtitleColor || undefined,
+          authorSize: coverAuthorSize,
+          authorColor: coverAuthorColor || undefined,
+          publisher: coverPublisher,
+          showMotif: coverShowMotif,
+          showDivider: coverShowDivider,
+          showTitlePageAfterCoverImage,
+        },
+      };
+      localStorage.setItem(STORAGE_GLOBAL_DESIGN, JSON.stringify(globalTemplate));
+      setBannerStatus('success');
+      setSavedBanner('تنظیمات استایل، رنگ پس‌زمینه، هدر و فوتر به عنوان پیش‌فرض کتاب‌های آینده ذخیره شد.');
       setTimeout(() => setSavedBanner(null), 3500);
     } catch (e) {
       console.warn('Could not save to localStorage');
@@ -389,6 +471,37 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
     setTimeout(() => {
       onPrintPdf(activeRange);
     }, 120);
+  };
+
+  const handleDownloadProtectedPdf = async () => {
+    setIsExportingProtectedPdf(true);
+    setBannerStatus('info');
+    setSavedBanner('درحال آماده‌سازی فایل PDF قفل‌شده و غیرقابل ویرایش...');
+    let success = false;
+    try {
+      const cfg = handleApplyConfig();
+      const updatedProject = { ...project, designConfig: cfg };
+      const activeRange = getActivePageRange();
+      success = await downloadProtectedPdf(updatedProject, {
+        pageRange: activeRange,
+        onProgress: (prog) => {
+          setProtectedPdfProgress(prog);
+          setSavedBanner(prog.message);
+        },
+      });
+      if (success) {
+        setBannerStatus('success');
+        setSavedBanner('✓ فایل PDF قفل‌شده و غیرقابل ویرایش با رمزنگاری ۱۲۸-بیتی با موفقیت دانلود شد.');
+      }
+    } catch (err: any) {
+      console.error('Protected PDF export error:', err);
+      setBannerStatus('error');
+      setSavedBanner(err?.message || 'خطا در تولید PDF قفل‌شده. لطفاً مجدداً امتحان کنید.');
+    } finally {
+      setIsExportingProtectedPdf(false);
+      setProtectedPdfProgress(null);
+      setTimeout(() => setSavedBanner(null), success ? 5500 : 7500);
+    }
   };
 
   const handleDownloadDocx = async () => {
@@ -721,6 +834,72 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
                   </div>
                 </div>
 
+                {/* Selectable Page Background Presets (سفید، کرمی، پاستیلی) */}
+                <div className="bg-slate-850 p-4 rounded-2xl border border-slate-750 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                      <Paintbrush className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>انتخاب رنگ پس‌زمینه صفحات (سفید، کرمی، کاغذی و پاستیلی):</span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={customColors.pageBgColor || activeTheme.pageBgColor}
+                        onChange={(e) => setCustomColors({ ...customColors, pageBgColor: e.target.value })}
+                        className="w-7 h-7 rounded-lg border border-slate-600 bg-slate-900 cursor-pointer p-0.5"
+                        title="انتخاب رنگ دلخواه کاغذ"
+                      />
+                      {customColors.pageBgColor && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const { pageBgColor: _removed, ...rest } = customColors;
+                            setCustomColors(rest);
+                          }}
+                          className="text-[10px] px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>پیش‌فرض تم</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {PAGE_BACKGROUND_PRESETS.map((bgPreset) => {
+                      const activeBg = (customColors.pageBgColor || activeTheme.pageBgColor).toLowerCase();
+                      const isSelected = activeBg === bgPreset.color.toLowerCase();
+                      return (
+                        <button
+                          key={bgPreset.id}
+                          type="button"
+                          onClick={() =>
+                            setCustomColors({
+                              ...customColors,
+                              pageBgColor: bgPreset.color,
+                              ...(bgPreset.textColor ? { textColor: bgPreset.textColor } : {}),
+                            })
+                          }
+                          className={`p-2 rounded-xl border text-right transition flex items-center gap-2 ${
+                            isSelected
+                              ? 'bg-slate-800 border-emerald-500 ring-2 ring-emerald-500/35 text-white font-bold'
+                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          <span
+                            className="w-6 h-6 rounded-lg border border-slate-500/50 shrink-0 shadow-inner"
+                            style={{ backgroundColor: bgPreset.color }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[11px] truncate">{bgPreset.name}</div>
+                            <div className="text-[9px] text-slate-400">{bgPreset.category}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Border Style Selection */}
                 <div className="bg-slate-850 p-4 rounded-2xl border border-slate-750 space-y-2.5">
                   <label className="block text-xs font-bold text-slate-200 flex items-center gap-1.5">
@@ -774,6 +953,91 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
             {/* TAB: Title & Cover Page Designer (طراحی و ویرایش صفحه اول و جلد کتاب) */}
             {activeTab === 'cover' && (
               <div className="space-y-4">
+                {/* 0. Full-Page Cover Image (پوشش تمام‌صفحه جلد کتاب) */}
+                <div className="bg-amber-500/5 border border-amber-500/25 p-4 rounded-2xl space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 pb-2">
+                    <h3 className="font-bold text-amber-300 flex items-center gap-1.5">
+                      <ImageIcon className="w-4 h-4 text-amber-400" />
+                      <span>تصویر تمام‌صفحه جلد کتاب (صفحه اول PDF و Word):</span>
+                    </h3>
+                    <span className="text-[10px] text-amber-200 bg-amber-500/15 px-2 py-0.5 rounded-full">
+                      بزرگ و تمام‌قد بدون حاشیه
+                    </span>
+                  </div>
+
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    در صورت انتخاب تصویر جلد (یا وجود تصویر جلد در صفحه اول کتاب)، تصویر به‌صورت کاملاً بزرگ یک صفحه کامل را می‌پوشاند و برگه عنوان کتاب (عنوان فارسی، انگلیسی و نویسنده) در صفحه بعدی قرار می‌گیرد.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <label className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer transition flex items-center gap-1.5 shadow-sm">
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>آپلود تصویر جلد کتاب</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            if (typeof reader.result === 'string') {
+                              setCoverImage(reader.result);
+                              setCoverPreviewSubMode('image');
+                            }
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                      />
+                    </label>
+
+                    {detectedCoverInfo.firstBookImg && coverImage !== detectedCoverInfo.firstBookImg && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCoverImage(detectedCoverInfo.firstBookImg);
+                          setCoverPreviewSubMode('image');
+                        }}
+                        className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-750 text-amber-300 border border-amber-500/30 font-semibold transition flex items-center gap-1.5"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>انتخاب اولین تصویر کتاب به عنوان جلد</span>
+                      </button>
+                    )}
+
+                    {coverImage && (
+                      <button
+                        type="button"
+                        onClick={() => setCoverImage('')}
+                        className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 font-semibold transition flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>حذف تصویر جلد دستی</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!coverImage && detectedCoverInfo.effectiveCoverImage && (
+                    <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-3 py-2 rounded-xl flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                      <span>تصویر جلد در صفحه اول کتاب به‌صورت خودکار شناسایی شد و هنگام خروجی یک صفحه کامل را می‌پوشاند.</span>
+                    </div>
+                  )}
+
+                  {(coverImage || detectedCoverInfo.effectiveCoverImage) && (
+                    <label className="flex items-center gap-2 cursor-pointer text-slate-200 pt-1">
+                      <input
+                        type="checkbox"
+                        checked={showTitlePageAfterCoverImage}
+                        onChange={(e) => setShowTitlePageAfterCoverImage(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-amber-500 focus:ring-0"
+                      />
+                      <span>درج صفحه عنوان کتاب (نام فارسی، نام انگلیسی و نویسنده) در صفحه دوم بعد از تصویر جلد</span>
+                    </label>
+                  )}
+                </div>
+
                 {/* 1. Cover Page Layout Options */}
                 <div className="bg-slate-850 p-4 rounded-2xl border border-slate-750 space-y-3 text-xs">
                   <div className="flex items-center justify-between border-b border-slate-750 pb-2">
@@ -1633,8 +1897,8 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
                         onChange={e => setTextAlignment(e.target.value as any)}
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white focus:outline-none focus:border-purple-500 font-medium text-xs"
                       >
-                        <option value="right">راست‌چین تمیز (توصیه شده برای Word - بدون کشیدگی و فاصله نازیبا)</option>
-                        <option value="both">تراز دوطرفه (Justified - خط‌کشی شده دوطرف)</option>
+                        <option value="both">جاستیفای کتابی (تراز دوطرفه متن — تیترها و خط آخر پاراگراف منظم)</option>
+                        <option value="right">راست‌چین ساده (بدون کشیدگی تراز دوطرفه)</option>
                       </select>
                     </div>
                   </div>
@@ -2360,14 +2624,18 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
 
             {/* Simulated Printed Page */}
             <div
-              className={`flex-1 rounded-2xl p-6 sm:p-7 shadow-2xl flex flex-col justify-between transition-all duration-300 select-none overflow-hidden min-h-[460px] relative ${
-                borderStyle === 'ornate_spiritual'
-                  ? 'border-4 border-double'
-                  : borderStyle === 'double_classic'
-                  ? 'border-4 border-double'
-                  : borderStyle === 'thin_modern'
-                  ? 'border'
-                  : ''
+              className={`flex-1 rounded-2xl shadow-2xl flex flex-col justify-between transition-all duration-300 select-none overflow-hidden min-h-[460px] relative ${
+                previewMode === 'cover' && detectedCoverInfo.effectiveCoverImage && coverPreviewSubMode === 'image'
+                  ? 'p-0'
+                  : `p-6 sm:p-7 ${
+                      borderStyle === 'ornate_spiritual'
+                        ? 'border-4 border-double'
+                        : borderStyle === 'double_classic'
+                        ? 'border-4 border-double'
+                        : borderStyle === 'thin_modern'
+                        ? 'border'
+                        : ''
+                    }`
               }`}
               style={{
                 backgroundColor: customColors.pageBgColor || activeTheme.pageBgColor,
@@ -2377,8 +2645,8 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
               }}
             >
               {/* Optional Subtle Watermark in Preview */}
-              {watermarkText.trim() && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-[0.07] overflow-hidden select-none">
+              {watermarkText.trim() && !(previewMode === 'cover' && detectedCoverInfo.effectiveCoverImage && coverPreviewSubMode === 'image') && (
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-[0.14] overflow-hidden select-none z-10">
                   <div
                     className="transform -rotate-45 text-2xl font-bold tracking-widest text-center whitespace-nowrap"
                     style={{ color: customColors.heading1Color || activeTheme.headingColor }}
@@ -2390,109 +2658,143 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
 
               {previewMode === 'cover' ? (
                 /* ================= COVER PAGE PREVIEW ================= */
-                <div
-                  className={`my-auto py-6 space-y-4 w-full ${
-                    coverLayout === 'right_aligned' ? 'text-right' : 'text-center'
-                  } ${
-                    coverLayout === 'framed_spiritual'
-                      ? 'border-2 border-double p-5 rounded-2xl'
-                      : ''
-                  }`}
-                  style={{
-                    borderColor: customColors.borderColor || activeTheme.borderColor,
-                  }}
-                >
-                  {/* Ornate Motif */}
-                  {coverShowMotif && (
-                    <div
-                      className="text-lg tracking-[6px] select-none"
-                      style={{ color: customColors.accentColor || activeTheme.accentColor }}
+                detectedCoverInfo.effectiveCoverImage && coverPreviewSubMode === 'image' ? (
+                  <div className="relative w-full h-full min-h-[460px] flex-1 bg-slate-950">
+                    <img
+                      src={detectedCoverInfo.effectiveCoverImage}
+                      alt={coverTitle || project.title || 'جلد کتاب'}
+                      className="w-full h-full min-h-[460px] object-cover block"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCoverPreviewSubMode('title')}
+                      className="absolute bottom-3 left-3 px-3 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 text-amber-300 text-[10px] font-bold border border-amber-500/40 backdrop-blur-sm shadow-lg"
                     >
-                      ✤ ───── ❦ ───── ✤
-                    </div>
-                  )}
+                      مشاهده برگه عنوان (صفحه ۲)
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    className={`my-auto py-6 space-y-4 w-full relative z-20 ${
+                      coverLayout === 'right_aligned' ? 'text-right' : 'text-center'
+                    } ${
+                      coverLayout === 'framed_spiritual'
+                        ? 'border-2 border-double p-5 rounded-2xl'
+                        : ''
+                    }`}
+                    style={{
+                      borderColor: customColors.borderColor || activeTheme.borderColor,
+                    }}
+                  >
+                    {detectedCoverInfo.effectiveCoverImage && (
+                      <div className="flex justify-center pb-1">
+                        <button
+                          type="button"
+                          onClick={() => setCoverPreviewSubMode('image')}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 text-[10px] font-bold border border-amber-500/30"
+                        >
+                          بازگشت به نمای تصویر جلد (صفحه ۱)
+                        </button>
+                      </div>
+                    )}
 
-                  {/* Title */}
-                  <div className="space-y-1.5 pt-2">
-                    <h2
-                      className="font-extrabold tracking-tight leading-tight"
-                      style={{
-                        fontSize: `${coverTitleSize * 0.72}pt`,
-                        color: coverTitleColor || customColors.heading1Color || activeTheme.headingColor,
-                      }}
-                    >
-                      {coverTitle || project.title || project.originalTitle || 'عنوان کتاب'}
-                    </h2>
+                    {/* Ornate Motif */}
+                    {coverShowMotif && (
+                      <div
+                        className="text-lg tracking-[6px] select-none"
+                        style={{ color: customColors.accentColor || activeTheme.accentColor }}
+                      >
+                        ✤ ───── ❦ ───── ✤
+                      </div>
+                    )}
 
-                    {coverSubtitle && (
-                      <p
-                        className="opacity-75 font-serif italic"
+                    {/* Title */}
+                    <div className="space-y-1.5 pt-2">
+                      <h2
+                        className="font-extrabold tracking-tight leading-tight"
                         style={{
-                          fontSize: `${coverSubtitleSize * 0.75}pt`,
-                          color: coverSubtitleColor || customColors.textColor || activeTheme.textColor,
+                          fontSize: `${coverTitleSize * 0.72}pt`,
+                          color: coverTitleColor || customColors.heading1Color || activeTheme.headingColor,
                         }}
                       >
-                        {coverSubtitle}
-                      </p>
-                    )}
-                  </div>
+                        {coverTitle || project.title || project.originalTitle || 'عنوان کتاب'}
+                      </h2>
 
-                  {/* Divider Symbol */}
-                  {coverShowDivider && (
-                    <div
-                      className="text-base select-none py-1"
-                      style={{ color: customColors.accentColor || activeTheme.accentColor }}
-                    >
-                      ❖
+                      {coverSubtitle && (
+                        <p
+                          dir={/[A-Za-z]/.test(coverSubtitle) && !/[\u0600-\u06FF]/.test(coverSubtitle) ? 'ltr' : 'rtl'}
+                          className={
+                            /[A-Za-z]/.test(coverSubtitle) && !/[\u0600-\u06FF]/.test(coverSubtitle)
+                              ? 'opacity-80 font-serif italic mt-1'
+                              : 'opacity-80 mt-1'
+                          }
+                          style={{
+                            fontSize: `${coverSubtitleSize * 0.75}pt`,
+                            color: coverSubtitleColor || customColors.textColor || activeTheme.textColor,
+                          }}
+                        >
+                          {coverSubtitle}
+                        </p>
+                      )}
                     </div>
-                  )}
 
-                  {/* Author, Translator, Publisher */}
-                  <div className="space-y-2 pt-2">
-                    {(coverAuthor || project.author) && (
+                    {/* Divider Symbol */}
+                    {coverShowDivider && (
                       <div
-                        className="font-bold opacity-90"
+                        className="text-base select-none py-1"
+                        style={{ color: customColors.accentColor || activeTheme.accentColor }}
+                      >
+                        ❖
+                      </div>
+                    )}
+
+                    {/* Author, Translator, Publisher */}
+                    <div className="space-y-2 pt-2">
+                      {(coverAuthor || (project.author && project.author !== 'نامشخص' ? project.author : '')) && (
+                        <div
+                          className="font-bold opacity-90"
+                          style={{
+                            fontSize: `${coverAuthorSize * 0.75}pt`,
+                            color: coverAuthorColor || customColors.textColor || activeTheme.textColor,
+                          }}
+                        >
+                          نویسنده: {coverAuthor || project.author}
+                        </div>
+                      )}
+
+                      {(coverTranslator || (project.translator && project.translator !== 'سامانه هوشمند ترجمه کتاب' && project.translator !== 'سامانه ترجمه' ? project.translator : '')) && (
+                        <div
+                          className="text-xs opacity-80"
+                          style={{ color: customColors.textColor || activeTheme.textColor }}
+                        >
+                          ترجمه و نگارش: {coverTranslator || project.translator}
+                        </div>
+                      )}
+
+                      {coverPublisher && (
+                        <div
+                          className="text-xs font-semibold pt-1"
+                          style={{ color: customColors.headerColor || activeTheme.textColor }}
+                        >
+                          {coverPublisher}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Bottom Note */}
+                    {coverNote && (
+                      <div
+                        className="text-[10px] opacity-60 pt-4 border-t border-dashed"
                         style={{
-                          fontSize: `${coverAuthorSize * 0.75}pt`,
-                          color: coverAuthorColor || customColors.textColor || activeTheme.textColor,
+                          borderColor: customColors.borderColor || activeTheme.borderColor,
+                          color: customColors.footerColor || activeTheme.textColor,
                         }}
                       >
-                        نویسنده: {coverAuthor || project.author}
-                      </div>
-                    )}
-
-                    {(coverTranslator || project.translator) && (
-                      <div
-                        className="text-xs opacity-80"
-                        style={{ color: customColors.textColor || activeTheme.textColor }}
-                      >
-                        ترجمه و نگارش: {coverTranslator || project.translator}
-                      </div>
-                    )}
-
-                    {coverPublisher && (
-                      <div
-                        className="text-xs font-semibold pt-1"
-                        style={{ color: customColors.headerColor || activeTheme.textColor }}
-                      >
-                        {coverPublisher}
+                        {coverNote}
                       </div>
                     )}
                   </div>
-
-                  {/* Bottom Note */}
-                  {coverNote && (
-                    <div
-                      className="text-[10px] opacity-60 pt-4 border-t border-dashed"
-                      style={{
-                        borderColor: customColors.borderColor || activeTheme.borderColor,
-                        color: customColors.footerColor || activeTheme.textColor,
-                      }}
-                    >
-                      {coverNote}
-                    </div>
-                  )}
-                </div>
+                )
               ) : (
                 /* ================= BODY PAGE PREVIEW ================= */
                 <>
@@ -2573,7 +2875,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
 
                     {/* Sample Distinct Paragraph 1 */}
                     <p
-                      className="text-justify leading-relaxed text-[11px] sm:text-xs"
+                      className={`${textAlignment === 'both' ? 'text-justify [text-align-last:right]' : 'text-right'} leading-relaxed text-[11px] sm:text-xs`}
                       style={{
                         lineHeight: lineSpacing === 'compact' ? 1.65 : lineSpacing === 'relaxed' ? 2.25 : 1.95,
                         fontSize: fontSize === 'small' ? '10px' : fontSize === 'large' ? '13px' : '11.5px',
@@ -2600,7 +2902,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
 
                     {/* Sample Distinct Paragraph 2 */}
                     <p
-                      className="text-justify leading-relaxed text-[11px] sm:text-xs"
+                      className={`${textAlignment === 'both' ? 'text-justify [text-align-last:right]' : 'text-right'} leading-relaxed text-[11px] sm:text-xs`}
                       style={{
                         lineHeight: lineSpacing === 'compact' ? 1.65 : lineSpacing === 'relaxed' ? 2.25 : 1.95,
                         fontSize: fontSize === 'small' ? '10px' : fontSize === 'large' ? '13px' : '11.5px',
@@ -2762,22 +3064,40 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
               {/* Standard Word DOCX Button */}
               <button
                 onClick={handleDownloadDocx}
-                disabled={isExportingDocx}
-                className="px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white transition flex items-center gap-2 shadow-lg shadow-blue-600/25 disabled:opacity-50"
+                disabled={isExportingDocx || isExportingProtectedPdf}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white transition flex items-center gap-2 shadow-lg shadow-blue-600/25 disabled:opacity-50"
                 title="دانلود فایل رسمی استاندارد مایکروسافت ورد (.docx) آماده چاپ"
               >
                 <FileText className="w-4 h-4" />
-                <span>{isExportingDocx ? 'درحال ساخت سند رسمی ورد...' : 'دانلود فایل استاندارد Word (.docx)'}</span>
+                <span>{isExportingDocx ? 'درحال ساخت سند ورد...' : 'دانلود Word (.docx)'}</span>
+              </button>
+
+              {/* Non-Editable Locked PDF Button */}
+              <button
+                onClick={handleDownloadProtectedPdf}
+                disabled={isExportingProtectedPdf || isExportingDocx}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white transition flex items-center gap-2 shadow-lg shadow-emerald-600/25 disabled:opacity-50"
+                title="دانلود مستقیم PDF قفل‌شده و غیرقابل ویرایش با حفظ اصالت کامل کتاب، بک‌گراند، واترمارک و جلد تمام‌صفحه"
+              >
+                <Lock className="w-4 h-4" />
+                <span>
+                  {isExportingProtectedPdf
+                    ? protectedPdfProgress
+                      ? `قفل‌گذاری (${protectedPdfProgress.currentPage} صفحه)...`
+                      : 'درحال ساخت PDF قفل‌شده...'
+                    : 'دانلود PDF قفل‌شده (غیرقابل ویرایش)'}
+                </span>
               </button>
 
               {/* Print & Save PDF Button */}
               <button
                 onClick={handlePrint}
-                className="px-5 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-amber-500 via-orange-500 to-indigo-600 hover:from-amber-400 hover:to-indigo-500 text-slate-950 transition flex items-center gap-2 shadow-lg shadow-amber-500/20 font-bold"
-                title="چاپ مستقیم یا ذخیره به صورت PDF با تنظیمات دلخواه"
+                disabled={isExportingProtectedPdf}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-amber-500 via-orange-500 to-indigo-600 hover:from-amber-400 hover:to-indigo-500 text-slate-950 transition flex items-center gap-2 shadow-lg shadow-amber-500/20 disabled:opacity-50"
+                title="چاپ مستقیم یا ذخیره از طریق دیالوگ چاپ مرورگر"
               >
                 <Printer className="w-4 h-4 text-slate-950" />
-                <span>چاپ و ذخیره فایل PDF</span>
+                <span>چاپ و ذخیره PDF</span>
               </button>
             </div>
           </div>

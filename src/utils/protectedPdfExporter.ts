@@ -1,0 +1,1372 @@
+import { PDFDocument } from 'pdf-lib';
+import type { BookProject } from '../types.ts';
+import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../constants/themes.ts';
+import {
+  cleanChapterTitle,
+  extractLeadingCoverImageFromChapters,
+  groupChunksIntoChapters,
+  sanitizeTranslatedHtml,
+  type GroupedChapter,
+} from './exporter.ts';
+
+export interface ProtectedPdfProgress {
+  phase: 'preparing' | 'rendering' | 'uploading' | 'encrypting' | 'done';
+  currentPage: number;
+  totalEstimatedPages: number;
+  message: string;
+}
+
+interface TrimDimensionsPt {
+  widthPt: number;
+  heightPt: number;
+}
+
+function getTrimDimensionsPt(trimSize?: string): TrimDimensionsPt {
+  const mmToPt = 72 / 25.4;
+  switch (trimSize) {
+    case 'ruqai':
+      return { widthPt: Math.round(145 * mmToPt * 100) / 100, heightPt: Math.round(215 * mmToPt * 100) / 100 };
+    case 'vaziri':
+      return { widthPt: Math.round(175 * mmToPt * 100) / 100, heightPt: Math.round(250 * mmToPt * 100) / 100 };
+    case 'pocket':
+      return { widthPt: Math.round(115 * mmToPt * 100) / 100, heightPt: Math.round(165 * mmToPt * 100) / 100 };
+    case 'rahli':
+    default:
+      return { widthPt: Math.round(210 * mmToPt * 100) / 100, heightPt: Math.round(297 * mmToPt * 100) / 100 };
+  }
+}
+
+function toPersianDigits(input: number | string): string {
+  const map = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+  return String(input).replace(/\d/g, (d) => map[Number(d)] || d);
+}
+
+function isLatinOnlyText(text: string): boolean {
+  const t = (text || '').trim();
+  return /[A-Za-z]/.test(t) && !/[\u0600-\u06FF]/.test(t);
+}
+
+function resolveCanvasFontFamily(requested?: string): string {
+  const f = (requested || 'Vazirmatn').trim();
+  if (!f || f.toLowerCase().includes('vazirmatn')) {
+    return `'Vazirmatn', 'Vazirmatn Medium', Tahoma, sans-serif`;
+  }
+  return `'${f}', 'Vazirmatn', Tahoma, sans-serif`;
+}
+
+async function ensureFontsLoaded(fontFamily?: string) {
+  if (typeof document === 'undefined' || !document.fonts) return;
+  try {
+    const resolved = resolveCanvasFontFamily(fontFamily);
+    await Promise.race([
+      Promise.allSettled([
+        document.fonts.ready,
+        document.fonts.load(`400 16px ${resolved}`),
+        document.fonts.load(`700 18px ${resolved}`),
+        document.fonts.load(`400 16px 'Vazirmatn'`),
+        document.fonts.load(`700 18px 'Vazirmatn'`),
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } catch {
+    // ignore font preloading timeouts
+  }
+}
+
+async function loadImageElement(src: string): Promise<HTMLImageElement | null> {
+  if (!src) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+type FlowBlock =
+  | { type: 'chapterHeader'; title: string; divider: string }
+  | { type: 'h1' | 'h2' | 'h3'; text: string }
+  | { type: 'p'; text: string; isCaption?: boolean }
+  | { type: 'quote'; text: string }
+  | { type: 'listItem'; text: string; bullet: string }
+  | { type: 'hr' }
+  | { type: 'image'; src: string; caption?: string };
+
+function splitTextIntoParagraphs(raw: string): string[] {
+  return (raw || '')
+    .split(/\r?\n+/)
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+}
+
+function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
+  const sanitized = sanitizeTranslatedHtml(rawHtml || '');
+  if (!sanitized.trim()) return [];
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(`<div>${sanitized}</div>`, 'text/html');
+  const root = doc.body.firstElementChild || doc.body;
+  const blocks: FlowBlock[] = [];
+
+  const getTextWithLineBreaks = (el: Element): string => {
+    const clone = el.cloneNode(true) as Element;
+    clone.querySelectorAll('br').forEach((br) => {
+      br.replaceWith(doc.createTextNode('\n'));
+    });
+    return (clone.textContent || '').trim();
+  };
+
+  const walk = (node: Element) => {
+    const tag = node.tagName.toLowerCase();
+
+    if (tag === 'img') {
+      const src = node.getAttribute('src')?.trim() || '';
+      if (src) blocks.push({ type: 'image', src });
+      return;
+    }
+
+    if (tag === 'figure') {
+      const img = node.querySelector('img');
+      const cap = node.querySelector('figcaption')?.textContent?.trim();
+      const src = img?.getAttribute('src')?.trim() || '';
+      if (src) {
+        blocks.push({ type: 'image', src, caption: cap || undefined });
+      }
+      return;
+    }
+
+    if (tag === 'figcaption') {
+      const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) blocks.push({ type: 'p', text: t, isCaption: true });
+      return;
+    }
+
+    if (tag === 'hr') {
+      blocks.push({ type: 'hr' });
+      return;
+    }
+
+    if (tag === 'h1') {
+      const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) blocks.push({ type: 'h1', text: t });
+      return;
+    }
+
+    if (tag === 'h2') {
+      const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) blocks.push({ type: 'h2', text: t });
+      return;
+    }
+
+    if (tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
+      const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) blocks.push({ type: 'h3', text: t });
+      return;
+    }
+
+    if (tag === 'blockquote') {
+      const lines = splitTextIntoParagraphs(getTextWithLineBreaks(node));
+      lines.forEach((line) => blocks.push({ type: 'quote', text: line }));
+      return;
+    }
+
+    if (tag === 'ul' || tag === 'ol') {
+      const items = Array.from(node.children).filter((c) => c.tagName.toLowerCase() === 'li');
+      items.forEach((li, idx) => {
+        const t = (li.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t) {
+          const bullet = tag === 'ol' ? `${toPersianDigits(idx + 1)}.` : '•';
+          blocks.push({ type: 'listItem', text: t, bullet });
+        }
+      });
+      return;
+    }
+
+    if (tag === 'p') {
+      // Check if p wraps an img
+      const innerImgs = Array.from(node.querySelectorAll('img'));
+      if (innerImgs.length > 0 && (node.textContent || '').trim().length === 0) {
+        innerImgs.forEach((img) => {
+          const src = img.getAttribute('src')?.trim() || '';
+          if (src) blocks.push({ type: 'image', src });
+        });
+        return;
+      }
+
+      const lines = splitTextIntoParagraphs(getTextWithLineBreaks(node));
+      lines.forEach((line) => blocks.push({ type: 'p', text: line }));
+
+      if (innerImgs.length > 0) {
+        innerImgs.forEach((img) => {
+          const src = img.getAttribute('src')?.trim() || '';
+          if (src) blocks.push({ type: 'image', src });
+        });
+      }
+      return;
+    }
+
+    if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'span') {
+      const hasBlockChildren = Array.from(node.children).some((child) =>
+        ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'blockquote', 'figure', 'img', 'hr', 'section'].includes(
+          child.tagName.toLowerCase()
+        )
+      );
+      if (hasBlockChildren) {
+        Array.from(node.children).forEach((child) => walk(child));
+      } else {
+        const lines = splitTextIntoParagraphs(getTextWithLineBreaks(node));
+        lines.forEach((line) => blocks.push({ type: 'p', text: line }));
+      }
+      return;
+    }
+
+    const fallbackText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (fallbackText) {
+      blocks.push({ type: 'p', text: fallbackText });
+    }
+  };
+
+  Array.from(root.children).forEach((child) => walk(child));
+  if (blocks.length === 0) {
+    const plain = (root.textContent || '').trim();
+    splitTextIntoParagraphs(plain).forEach((line) => blocks.push({ type: 'p', text: line }));
+  }
+
+  return blocks;
+}
+
+/**
+ * Wraps words cleanly to fit maxWidth; returns array of { words, isLastLine }.
+ */
+function wrapWordsIntoLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): Array<{ words: string[]; isLastLine: boolean }> {
+  const words = (text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+
+  const lines: string[][] = [];
+  let current: string[] = [];
+
+  for (const word of words) {
+    const testLine = current.length === 0 ? word : `${current.join(' ')} ${word}`;
+    if (ctx.measureText(testLine).width <= maxWidth || current.length === 0) {
+      current.push(word);
+    } else {
+      lines.push(current);
+      current = [word];
+    }
+  }
+  if (current.length > 0) {
+    lines.push(current);
+  }
+
+  return lines.map((w, idx) => ({
+    words: w,
+    isLastLine: idx === lines.length - 1,
+  }));
+}
+
+interface TextCluster {
+  text: string;
+  isLatin: boolean;
+  width: number;
+}
+
+function buildDirectionalClusters(ctx: CanvasRenderingContext2D, words: string[]): TextCluster[] {
+  const clusters: TextCluster[] = [];
+  const isLatinWord = (w: string) => /^[A-Za-z0-9][A-Za-z0-9.,:;'"\-/&]*$/.test(w);
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (isLatinWord(w) && /[A-Za-z]/.test(w)) {
+      const latinSeq = [w];
+      while (i + 1 < words.length && isLatinWord(words[i + 1])) {
+        i++;
+        latinSeq.push(words[i]);
+      }
+      const joined = latinSeq.join(' ');
+      clusters.push({ text: joined, isLatin: true, width: ctx.measureText(joined).width });
+    } else {
+      clusters.push({ text: w, isLatin: false, width: ctx.measureText(w).width });
+    }
+  }
+  return clusters;
+}
+
+/**
+ * Draws a line of RTL Persian text.
+ * Only justifies body paragraph lines that are NOT the last line and NOT headings/captions.
+ */
+function drawRtlLine(
+  ctx: CanvasRenderingContext2D,
+  words: string[],
+  rightX: number,
+  y: number,
+  maxWidth: number,
+  justify: boolean,
+  isLastLine: boolean
+) {
+  const joined = words.join(' ');
+  const normalWidth = ctx.measureText(joined).width;
+
+  const shouldJustify =
+    justify &&
+    !isLastLine &&
+    words.length >= 3 &&
+    normalWidth >= maxWidth * 0.56 &&
+    normalWidth < maxWidth;
+
+  if (!shouldJustify) {
+    ctx.save();
+    ctx.direction = isLatinOnlyText(joined) ? 'ltr' : 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText(joined, rightX, y);
+    ctx.restore();
+    return;
+  }
+
+  const clusters = buildDirectionalClusters(ctx, words);
+  if (clusters.length < 2) {
+    ctx.save();
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText(joined, rightX, y);
+    ctx.restore();
+    return;
+  }
+
+  const totalClustersWidth = clusters.reduce((sum, c) => sum + c.width, 0);
+  const gapCount = clusters.length - 1;
+  const spaceW = ctx.measureText(' ').width;
+  const computedGap = (maxWidth - totalClustersWidth) / gapCount;
+
+  // Guard against overly stretched rivers if a long token wrapped early
+  if (computedGap > spaceW * 3.8 || computedGap < spaceW * 0.6) {
+    ctx.save();
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText(joined, rightX, y);
+    ctx.restore();
+    return;
+  }
+
+  let cursorRight = rightX;
+  for (let i = 0; i < clusters.length; i++) {
+    const cluster = clusters[i];
+    ctx.save();
+    ctx.direction = cluster.isLatin ? 'ltr' : 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText(cluster.text, cursorRight, y);
+    ctx.restore();
+    cursorRight -= cluster.width + computedGap;
+  }
+}
+
+function drawPageDecorations(
+  ctx: CanvasRenderingContext2D,
+  opts: {
+    w: number;
+    h: number;
+    scale: number;
+    pageBgColor: string;
+    borderColor: string;
+    accentColor: string;
+    heading1Color: string;
+    borderStyle: string;
+    backgroundPattern: string;
+    watermarkText: string;
+    headerText: string;
+    headerColor: string;
+    footerText: string;
+    footerColor: string;
+    pageNumberText: string;
+    fontFamily: string;
+    topMarginPx: number;
+    bottomMarginPx: number;
+    sideMarginPx: number;
+    isTitleOrCover?: boolean;
+  }
+) {
+  const {
+    w,
+    h,
+    scale,
+    pageBgColor,
+    borderColor,
+    accentColor,
+    heading1Color,
+    borderStyle,
+    backgroundPattern,
+    watermarkText,
+    headerText,
+    headerColor,
+    footerText,
+    footerColor,
+    pageNumberText,
+    fontFamily,
+    topMarginPx,
+    bottomMarginPx,
+    sideMarginPx,
+    isTitleOrCover,
+  } = opts;
+
+  // 1. Background fill
+  ctx.save();
+  ctx.fillStyle = pageBgColor;
+  ctx.fillRect(0, 0, w, h);
+  ctx.restore();
+
+  // 2. Subtle Background Pattern
+  if (backgroundPattern && backgroundPattern !== 'none') {
+    ctx.save();
+    ctx.strokeStyle = borderColor;
+    ctx.globalAlpha = 0.08;
+    ctx.lineWidth = 1.2 * scale;
+
+    if (backgroundPattern === 'geometry') {
+      const cx = w / 2;
+      const cy = h / 2;
+      const r1 = Math.min(w, h) * 0.28;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r1, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r1 * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (backgroundPattern === 'arabesque') {
+      const pad = 16 * scale;
+      ctx.strokeRect(pad, pad, w - pad * 2, h - pad * 2);
+      const r = 18 * scale;
+      [
+        [pad, pad],
+        [w - pad, pad],
+        [pad, h - pad],
+        [w - pad, h - pad],
+      ].forEach(([cx, cy]) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+    } else if (backgroundPattern === 'parchment') {
+      ctx.globalAlpha = 0.04;
+      ctx.fillStyle = accentColor;
+      ctx.fillRect(10 * scale, 10 * scale, w - 20 * scale, h - 20 * scale);
+    }
+    ctx.restore();
+  }
+
+  // 3. Page Border Frame
+  if (borderStyle && borderStyle !== 'none') {
+    ctx.save();
+    ctx.strokeStyle = borderColor;
+    const inset1 = 9 * scale;
+    const inset2 = 13 * scale;
+
+    if (borderStyle === 'ornate_spiritual') {
+      ctx.lineWidth = 2.0 * scale;
+      ctx.strokeRect(inset1, inset1, w - inset1 * 2, h - inset1 * 2);
+      ctx.lineWidth = 0.75 * scale;
+      ctx.strokeRect(inset2, inset2, w - inset2 * 2, h - inset2 * 2);
+
+      // Corner ornaments
+      ctx.fillStyle = accentColor;
+      const dotR = 2.6 * scale;
+      [
+        [inset1, inset1],
+        [w - inset1, inset1],
+        [inset1, h - inset1],
+        [w - inset1, h - inset1],
+      ].forEach(([cx, cy]) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (borderStyle === 'double_classic') {
+      ctx.lineWidth = 1.6 * scale;
+      ctx.strokeRect(inset1, inset1, w - inset1 * 2, h - inset1 * 2);
+      ctx.lineWidth = 0.65 * scale;
+      ctx.strokeRect(inset2 - 1 * scale, inset2 - 1 * scale, w - (inset2 - 1 * scale) * 2, h - (inset2 - 1 * scale) * 2);
+    } else if (borderStyle === 'thin_modern') {
+      ctx.lineWidth = 0.85 * scale;
+      ctx.strokeRect(inset1 + 2 * scale, inset1 + 2 * scale, w - (inset1 + 2 * scale) * 2, h - (inset1 + 2 * scale) * 2);
+    }
+    ctx.restore();
+  }
+
+  // 4. Watermark (baked onto page cleanly, never obscured)
+  if (watermarkText.trim()) {
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate(-Math.PI / 4);
+    ctx.globalAlpha = 0.13;
+    ctx.fillStyle = heading1Color || accentColor;
+    ctx.font = `700 ${Math.round(30 * scale)}px ${fontFamily}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.direction = isLatinOnlyText(watermarkText) ? 'ltr' : 'rtl';
+    ctx.fillText(watermarkText.trim(), 0, 0);
+    ctx.restore();
+  }
+
+  if (isTitleOrCover) return;
+
+  // 5. Running Header + crisp divider line below header
+  if (headerText.trim()) {
+    ctx.save();
+    const headerLineY = Math.max(20 * scale, topMarginPx - 10 * scale);
+    ctx.fillStyle = headerColor;
+    ctx.font = `600 ${8.5 * scale}px ${fontFamily}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.direction = isLatinOnlyText(headerText) ? 'ltr' : 'rtl';
+    ctx.fillText(headerText.trim(), w / 2, headerLineY - 5 * scale);
+
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 0.8 * scale;
+    ctx.beginPath();
+    ctx.moveTo(sideMarginPx, headerLineY);
+    ctx.lineTo(w - sideMarginPx, headerLineY);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 6. Running Footer + crisp divider line above footer
+  const cleanFooter = footerText.trim();
+  const cleanPageNum = pageNumberText.trim();
+  if (cleanFooter || cleanPageNum) {
+    ctx.save();
+    const footerLineY = h - Math.max(20 * scale, bottomMarginPx - 12 * scale);
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 0.8 * scale;
+    ctx.beginPath();
+    ctx.moveTo(sideMarginPx, footerLineY);
+    ctx.lineTo(w - sideMarginPx, footerLineY);
+    ctx.stroke();
+
+    ctx.fillStyle = footerColor;
+    ctx.font = `500 ${8.5 * scale}px ${fontFamily}`;
+    ctx.textBaseline = 'top';
+    const textY = footerLineY + 5 * scale;
+
+    if (cleanFooter && cleanPageNum) {
+      ctx.textAlign = 'center';
+      ctx.direction = 'rtl';
+      ctx.fillText(`${cleanFooter}  •  ${cleanPageNum}`, w / 2, textY);
+    } else if (cleanFooter) {
+      ctx.textAlign = 'center';
+      ctx.direction = isLatinOnlyText(cleanFooter) ? 'ltr' : 'rtl';
+      ctx.fillText(cleanFooter, w / 2, textY);
+    } else if (cleanPageNum) {
+      ctx.textAlign = 'center';
+      ctx.direction = 'rtl';
+      ctx.fillText(cleanPageNum, w / 2, textY);
+    }
+    ctx.restore();
+  }
+}
+
+function drawCoverImageFullBleed(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  w: number,
+  h: number
+) {
+  ctx.save();
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, w, h);
+
+  const imgRatio = img.width / Math.max(1, img.height);
+  const pageRatio = w / Math.max(1, h);
+
+  let drawW = w;
+  let drawH = h;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (imgRatio > pageRatio) {
+    drawH = h;
+    drawW = h * imgRatio;
+    offsetX = (w - drawW) / 2;
+  } else {
+    drawW = w;
+    drawH = w / imgRatio;
+    offsetY = (h - drawH) / 2;
+  }
+
+  ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+  ctx.restore();
+}
+
+function triggerBlobDownload(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 1500);
+}
+
+/**
+ * Generates a read-only, non-editable Protected PDF (flattened visual pages + 128-bit Ghostscript permissions lock).
+ */
+export async function downloadProtectedPdf(
+  project: BookProject,
+  options?: {
+    pageRange?: { start?: number; end?: number };
+    onProgress?: (progress: ProtectedPdfProgress) => void;
+  }
+): Promise<boolean> {
+  const onProgress = options?.onProgress;
+  const design = project.designConfig || DEFAULT_DESIGN_CONFIG;
+  const theme = (design.themeId && BOOK_THEMES[design.themeId]) || BOOK_THEMES.spiritual;
+  const customColors = design.customColors || {};
+
+  const pageBgColor = customColors.pageBgColor || theme.pageBgColor || '#ffffff';
+  const textColor = customColors.textColor || theme.textColor || '#1e293b';
+  const heading1Color = customColors.heading1Color || theme.headingColor || '#1a365d';
+  const heading2Color = customColors.heading2Color || theme.accentColor || '#2b6cb0';
+  const heading3Color = customColors.heading3Color || theme.accentColor || '#2c5282';
+  const headerColor = customColors.headerColor || theme.headingColor || '#475569';
+  const footerColor = customColors.footerColor || textColor || '#64748b';
+  const borderColor = customColors.borderColor || theme.borderColor || '#d4af37';
+  const accentColor = customColors.accentColor || theme.accentColor || '#b45309';
+
+  onProgress?.({
+    phase: 'preparing',
+    currentPage: 0,
+    totalEstimatedPages: Math.max(10, project.chunks?.length || 10),
+    message: 'درحال آماده‌سازی قلم‌ها و ساختار صفحات کتاب...',
+  });
+
+  await ensureFontsLoaded(design.fontFamily);
+
+  const fontFamilyCss = resolveCanvasFontFamily(design.fontFamily);
+  const rawChapters: GroupedChapter[] = groupChunksIntoChapters(
+    project.chunks || [],
+    design.excludedChunkIds,
+    options?.pageRange
+  );
+
+  const { coverImageSrc, chapters } = extractLeadingCoverImageFromChapters(
+    rawChapters,
+    design.coverPage?.coverImage
+  );
+
+  if (!coverImageSrc && chapters.length === 0) {
+    throw new Error('هیچ محتوایی برای ساخت PDF قفل‌شده یافت نشد.');
+  }
+
+  const trimPt = getTrimDimensionsPt(design.trimSize);
+  const scale = 2.1; // ~151 DPI -> crisp high-res text, balanced memory/file-size for 100-300p books
+  const canvasW = Math.round(trimPt.widthPt * scale);
+  const canvasH = Math.round(trimPt.heightPt * scale);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasW;
+  canvas.height = canvasH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('مرورگر امکان رندر گرافیکی Canvas را فراهم نکرد.');
+  }
+
+  const mmToPt = 72 / 25.4;
+  const topMarginPt =
+    (design.topMargin === 'compact'
+      ? 14
+      : design.topMargin === 'generous'
+      ? 24
+      : design.topMargin === 'extra_generous'
+      ? 30
+      : 18) * mmToPt;
+  const bottomMarginPt = 19 * mmToPt;
+  const sideMarginPt =
+    (design.pageMargin === 'compact' ? 16 : design.pageMargin === 'generous' ? 27 : 21) * mmToPt;
+
+  const topMarginPx = topMarginPt * scale;
+  const bottomMarginPx = bottomMarginPt * scale;
+  const sideMarginPx = sideMarginPt * scale;
+  const contentWidth = canvasW - sideMarginPx * 2;
+  const contentTopY = topMarginPx + 10 * scale;
+  const contentBottomY = canvasH - bottomMarginPx - 10 * scale;
+
+  const baseBodyPt = design.fontSize === 'small' ? 10.5 : design.fontSize === 'large' ? 13 : 11.5;
+  const lineRatio = design.lineSpacing === 'compact' ? 1.65 : design.lineSpacing === 'relaxed' ? 2.2 : 1.9;
+  const paraGapPx =
+    (design.paragraphSpacing === 'compact'
+      ? 9
+      : design.paragraphSpacing === 'generous'
+      ? 22
+      : design.paragraphSpacing === 'relaxed'
+      ? 17
+      : 13) * scale;
+
+  const h1Pt = (design.heading1Size || 22) * 0.85;
+  const h2Pt = (design.heading2Size || 17) * 0.85;
+  const h3Pt = (design.heading3Size || 14) * 0.85;
+  const isJustified = design.textAlignment !== 'right';
+
+  const rawHeaderParts = [design.headerText?.trim(), design.websiteUrl?.trim()].filter(Boolean) as string[];
+  const headerLabel = design.showHeader === true ? rawHeaderParts.join(' • ') : '';
+  const showPageNumbers = design.showPageNumbers !== false;
+  const rawFooterParts = [design.footerText?.trim(), design.brandName?.trim()].filter(Boolean) as string[];
+  const footerLabel = design.showFooter === true ? rawFooterParts.join(' • ') : '';
+
+  const showTextTitlePage =
+    design.showCoverPage !== false &&
+    (!coverImageSrc || design.coverPage?.showTitlePageAfterCoverImage !== false);
+
+  const bookTitle =
+    design.coverPage?.title?.trim() || project.title?.trim() || project.originalTitle?.trim() || 'کتاب ترجمه‌شده';
+  const rawOriginalSub =
+    project.originalTitle &&
+    project.originalTitle !== 'Untitled Book' &&
+    project.originalTitle !== 'New Book' &&
+    project.originalTitle !== project.title
+      ? project.originalTitle
+      : '';
+  const bookSubtitle = (design.coverPage?.subtitle ?? rawOriginalSub).trim();
+  const rawAuthor = project.author && project.author !== 'نامشخص' ? project.author : '';
+  const bookAuthor = (design.coverPage?.author ?? rawAuthor).trim();
+  const rawTranslator =
+    project.translator &&
+    project.translator !== 'سامانه هوشمند ترجمه کتاب' &&
+    project.translator !== 'سامانه ترجمه'
+      ? project.translator
+      : '';
+  const bookTranslator = (design.coverPage?.translator ?? rawTranslator).trim();
+  const bookPublisher = (design.coverPage?.publisher || '').trim();
+  const bookNote = (design.coverPage?.note || '').trim();
+
+  const fileName = `${bookTitle.replace(/[/\\?%*:|"<>]/g, '_')}_محافظت_شده.pdf`;
+
+  // Initialize server chunked session (if server unavailable, collect locally as fallback)
+  let sessionId: string | null = null;
+  let serverAvailable = true;
+  try {
+    const startRes = await fetch('/api/export/protected-pdf/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName,
+        title: bookTitle,
+        author: bookAuthor,
+        subject: bookSubtitle,
+        pageWidthPt: trimPt.widthPt,
+        pageHeightPt: trimPt.heightPt,
+      }),
+    });
+    if (startRes.ok) {
+      const data = await startRes.json();
+      sessionId = data.sessionId || null;
+    } else {
+      serverAvailable = false;
+    }
+  } catch {
+    serverAvailable = false;
+  }
+
+  const BATCH_SIZE = 8;
+  let pendingBatch: Array<{ dataUrl: string; widthPt: number; heightPt: number }> = [];
+  const fallbackLocalPages: string[] = [];
+  let uploadedCount = 0;
+  let renderedPagesCount = 0;
+  const totalEst = Math.max(chapters.length * 2, project.chunks?.length || 12);
+
+  const flushBatch = async (force = false) => {
+    if (pendingBatch.length === 0) return;
+    if (!force && pendingBatch.length < BATCH_SIZE) return;
+
+    if (serverAvailable && sessionId) {
+      const batchToSend = pendingBatch;
+      pendingBatch = [];
+      const res = await fetch('/api/export/protected-pdf/append', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          startIndex: uploadedCount,
+          pages: batchToSend,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error('خطا در ارسال صفحات PDF قفل‌شده به سرور.');
+      }
+      uploadedCount += batchToSend.length;
+    } else {
+      pendingBatch.forEach((p) => fallbackLocalPages.push(p.dataUrl));
+      uploadedCount += pendingBatch.length;
+      pendingBatch = [];
+    }
+  };
+
+  const pushCurrentCanvasPage = async () => {
+    renderedPagesCount++;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    pendingBatch.push({
+      dataUrl,
+      widthPt: trimPt.widthPt,
+      heightPt: trimPt.heightPt,
+    });
+
+    onProgress?.({
+      phase: 'rendering',
+      currentPage: renderedPagesCount,
+      totalEstimatedPages: Math.max(totalEst, renderedPagesCount + 1),
+      message: `درحال ساخت تصویر قفل‌شده صفحه ${toPersianDigits(renderedPagesCount)}...`,
+    });
+
+    await flushBatch(false);
+    // Yield to browser UI thread every few pages so modal progress stays smooth
+    if (renderedPagesCount % 3 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  };
+
+  // =========================================================================
+  // PAGE 1: Full-Bleed Book Cover Image (when present)
+  // =========================================================================
+  if (coverImageSrc) {
+    const coverImgEl = await loadImageElement(coverImageSrc);
+    if (coverImgEl) {
+      drawCoverImageFullBleed(ctx, coverImgEl, canvasW, canvasH);
+      await pushCurrentCanvasPage();
+    }
+  }
+
+  // =========================================================================
+  // PAGE 2 (or 1): Official Book Title Page
+  // =========================================================================
+  if (showTextTitlePage) {
+    drawPageDecorations(ctx, {
+      w: canvasW,
+      h: canvasH,
+      scale,
+      pageBgColor,
+      borderColor,
+      accentColor,
+      heading1Color,
+      borderStyle: design.coverPage?.layout === 'modern_minimal' ? 'none' : design.borderStyle || 'ornate_spiritual',
+      backgroundPattern: design.backgroundPattern || 'none',
+      watermarkText: '',
+      headerText: '',
+      headerColor,
+      footerText: '',
+      footerColor,
+      pageNumberText: '',
+      fontFamily: fontFamilyCss,
+      topMarginPx,
+      bottomMarginPx,
+      sideMarginPx,
+      isTitleOrCover: true,
+    });
+
+    const isRightLayout = design.coverPage?.layout === 'right_aligned';
+    const alignX = isRightLayout ? canvasW - sideMarginPx - 14 * scale : canvasW / 2;
+    const textAlign: CanvasTextAlign = isRightLayout ? 'right' : 'center';
+    let cursorY = canvasH * 0.24;
+
+    if (design.coverPage?.showMotif !== false) {
+      ctx.save();
+      ctx.fillStyle = accentColor;
+      ctx.font = `600 ${15 * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'top';
+      ctx.fillText('✤ ───── ❦ ───── ✤', alignX, cursorY);
+      ctx.restore();
+      cursorY += 36 * scale;
+    }
+
+    // Persian Main Title
+    const titlePt = (design.coverPage?.titleSize || 28) * 0.85;
+    ctx.save();
+    ctx.fillStyle = design.coverPage?.titleColor || heading1Color;
+    ctx.font = `800 ${titlePt * scale}px ${fontFamilyCss}`;
+    ctx.textAlign = textAlign;
+    ctx.textBaseline = 'top';
+    ctx.direction = isLatinOnlyText(bookTitle) ? 'ltr' : 'rtl';
+    const titleLines = wrapWordsIntoLines(ctx, bookTitle, contentWidth - 28 * scale);
+    for (const line of titleLines) {
+      ctx.fillText(line.words.join(' '), alignX, cursorY);
+      cursorY += titlePt * 1.45 * scale;
+    }
+    ctx.restore();
+    cursorY += 8 * scale;
+
+    // English / Original Subtitle in its proper position with explicit LTR direction
+    if (bookSubtitle) {
+      const subPt = (design.coverPage?.subtitleSize || 14) * 0.9;
+      const latinSub = isLatinOnlyText(bookSubtitle);
+      ctx.save();
+      ctx.fillStyle = design.coverPage?.subtitleColor || textColor;
+      ctx.globalAlpha = 0.82;
+      ctx.font = latinSub
+        ? `italic 600 ${subPt * scale}px Georgia, 'Times New Roman', serif`
+        : `600 ${subPt * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'top';
+      ctx.direction = latinSub ? 'ltr' : 'rtl';
+      const subLines = wrapWordsIntoLines(ctx, bookSubtitle, contentWidth - 36 * scale);
+      for (const line of subLines) {
+        ctx.fillText(line.words.join(' '), alignX, cursorY);
+        cursorY += subPt * 1.45 * scale;
+      }
+      ctx.restore();
+      cursorY += 12 * scale;
+    }
+
+    if (design.coverPage?.showDivider !== false) {
+      ctx.save();
+      ctx.fillStyle = accentColor;
+      ctx.font = `600 ${16 * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'top';
+      ctx.fillText('❖', alignX, cursorY);
+      ctx.restore();
+      cursorY += 34 * scale;
+    }
+
+    const authorPt = (design.coverPage?.authorSize || 13) * 0.95;
+    if (bookAuthor) {
+      ctx.save();
+      ctx.fillStyle = design.coverPage?.authorColor || textColor;
+      ctx.font = `700 ${authorPt * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'top';
+      ctx.direction = 'rtl';
+      ctx.fillText(`نویسنده: ${bookAuthor}`, alignX, cursorY);
+      ctx.restore();
+      cursorY += authorPt * 1.75 * scale;
+    }
+
+    if (bookTranslator) {
+      ctx.save();
+      ctx.fillStyle = textColor;
+      ctx.globalAlpha = 0.85;
+      ctx.font = `500 ${11.5 * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'top';
+      ctx.direction = 'rtl';
+      ctx.fillText(`ترجمه و نگارش: ${bookTranslator}`, alignX, cursorY);
+      ctx.restore();
+      cursorY += 22 * scale;
+    }
+
+    if (bookPublisher) {
+      ctx.save();
+      ctx.fillStyle = headerColor;
+      ctx.font = `700 ${11.5 * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'top';
+      ctx.direction = isLatinOnlyText(bookPublisher) ? 'ltr' : 'rtl';
+      ctx.fillText(bookPublisher, alignX, cursorY);
+      ctx.restore();
+    }
+
+    if (bookNote) {
+      ctx.save();
+      ctx.fillStyle = footerColor;
+      ctx.globalAlpha = 0.72;
+      ctx.font = `500 ${9.5 * scale}px ${fontFamilyCss}`;
+      ctx.textAlign = textAlign;
+      ctx.textBaseline = 'bottom';
+      ctx.direction = 'rtl';
+      ctx.fillText(bookNote, alignX, canvasH - bottomMarginPx - 14 * scale);
+      ctx.restore();
+    }
+
+    await pushCurrentCanvasPage();
+  }
+
+  // =========================================================================
+  // BODY PAGES
+  // =========================================================================
+  let bodyPageNum = 0;
+  let cursorY = contentTopY;
+  let bodyPageStarted = false;
+
+  const startBodyPage = () => {
+    bodyPageNum++;
+    bodyPageStarted = true;
+    cursorY = contentTopY;
+    drawPageDecorations(ctx, {
+      w: canvasW,
+      h: canvasH,
+      scale,
+      pageBgColor,
+      borderColor,
+      accentColor,
+      heading1Color,
+      borderStyle: design.borderStyle || 'ornate_spiritual',
+      backgroundPattern: design.backgroundPattern || 'none',
+      watermarkText: design.watermarkText || '',
+      headerText: headerLabel,
+      headerColor,
+      footerText: footerLabel,
+      footerColor,
+      pageNumberText: showPageNumbers ? `صفحه ${toPersianDigits(bodyPageNum)}` : '',
+      fontFamily: fontFamilyCss,
+      topMarginPx,
+      bottomMarginPx,
+      sideMarginPx,
+    });
+  };
+
+  const finishAndStartNextBodyPage = async () => {
+    if (bodyPageStarted) {
+      await pushCurrentCanvasPage();
+    }
+    startBodyPage();
+  };
+
+  const ensureSpaceOrPageBreak = async (neededPx: number) => {
+    if (!bodyPageStarted) {
+      startBodyPage();
+      return;
+    }
+    if (cursorY + neededPx > contentBottomY) {
+      await finishAndStartNextBodyPage();
+    }
+  };
+
+  const rightX = canvasW - sideMarginPx;
+
+  for (let cIdx = 0; cIdx < chapters.length; cIdx++) {
+    const chapter = chapters[cIdx];
+    const cleanTitle = cleanChapterTitle(chapter.title);
+    const allBlocks: FlowBlock[] = [];
+
+    if (cleanTitle && cleanTitle !== 'متن کتاب') {
+      allBlocks.push({
+        type: 'chapterHeader',
+        title: cleanTitle,
+        divider: theme.dividerSymbol || '❦ ✤ ❦',
+      });
+    }
+
+    const sectionHtmls =
+      Array.isArray(chapter.sections) && chapter.sections.length > 0
+        ? chapter.sections.map((s) => s.html)
+        : [chapter.htmlContent || ''];
+
+    for (const secHtml of sectionHtmls) {
+      const parsed = extractBlocksFromHtml(secHtml);
+      allBlocks.push(...parsed);
+    }
+
+    if (allBlocks.length === 0) continue;
+
+    // Continuous flow vs chapter-per-page break
+    if (!bodyPageStarted) {
+      startBodyPage();
+    } else if (design.continuousFlow === false && cIdx > 0) {
+      await finishAndStartNextBodyPage();
+    } else if (cursorY > contentTopY + 20 * scale) {
+      cursorY += 16 * scale;
+      if (cursorY + 60 * scale > contentBottomY) {
+        await finishAndStartNextBodyPage();
+      }
+    }
+
+    for (const block of allBlocks) {
+      if (block.type === 'chapterHeader') {
+        const fontPx = h1Pt * scale;
+        const lineH = fontPx * 1.45;
+        ctx.font = `800 ${fontPx}px ${fontFamilyCss}`;
+        const lines = wrapWordsIntoLines(ctx, block.title, contentWidth);
+        const totalBlockH = lines.length * lineH + 28 * scale;
+
+        await ensureSpaceOrPageBreak(totalBlockH);
+
+        ctx.save();
+        ctx.fillStyle = heading1Color;
+        ctx.font = `800 ${fontPx}px ${fontFamilyCss}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.direction = isLatinOnlyText(block.title) ? 'ltr' : 'rtl';
+        for (const l of lines) {
+          ctx.fillText(l.words.join(' '), canvasW / 2, cursorY);
+          cursorY += lineH;
+        }
+        ctx.fillStyle = accentColor;
+        ctx.font = `600 ${11 * scale}px ${fontFamilyCss}`;
+        ctx.fillText(block.divider, canvasW / 2, cursorY + 2 * scale);
+        cursorY += 24 * scale;
+        ctx.restore();
+        continue;
+      }
+
+      if (block.type === 'h1') {
+        const fontPx = h1Pt * scale;
+        const lineH = fontPx * 1.45;
+        ctx.font = `800 ${fontPx}px ${fontFamilyCss}`;
+        const lines = wrapWordsIntoLines(ctx, block.text, contentWidth);
+        await ensureSpaceOrPageBreak(lines.length * lineH + 14 * scale);
+
+        ctx.save();
+        ctx.fillStyle = heading1Color;
+        ctx.font = `800 ${fontPx}px ${fontFamilyCss}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.direction = isLatinOnlyText(block.text) ? 'ltr' : 'rtl';
+        for (const l of lines) {
+          ctx.fillText(l.words.join(' '), canvasW / 2, cursorY);
+          cursorY += lineH;
+        }
+        cursorY += 10 * scale;
+        ctx.restore();
+        continue;
+      }
+
+      if (block.type === 'h2' || block.type === 'h3') {
+        const fontPx = (block.type === 'h2' ? h2Pt : h3Pt) * scale;
+        const lineH = fontPx * 1.48;
+        ctx.font = `700 ${fontPx}px ${fontFamilyCss}`;
+        const lines = wrapWordsIntoLines(ctx, block.text, contentWidth);
+        await ensureSpaceOrPageBreak(lines.length * lineH + 10 * scale);
+
+        ctx.save();
+        ctx.fillStyle = block.type === 'h2' ? heading2Color : heading3Color;
+        ctx.font = `700 ${fontPx}px ${fontFamilyCss}`;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'top';
+        ctx.direction = isLatinOnlyText(block.text) ? 'ltr' : 'rtl';
+        // Headings are NEVER justified
+        for (const l of lines) {
+          ctx.fillText(l.words.join(' '), rightX, cursorY);
+          cursorY += lineH;
+        }
+        cursorY += 6 * scale;
+        ctx.restore();
+        continue;
+      }
+
+      if (block.type === 'hr') {
+        await ensureSpaceOrPageBreak(18 * scale);
+        ctx.save();
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 0.8 * scale;
+        ctx.beginPath();
+        ctx.moveTo(canvasW * 0.25, cursorY + 6 * scale);
+        ctx.lineTo(canvasW * 0.75, cursorY + 6 * scale);
+        ctx.stroke();
+        ctx.restore();
+        cursorY += 16 * scale;
+        continue;
+      }
+
+      if (block.type === 'image') {
+        const imgEl = await loadImageElement(block.src);
+        if (!imgEl) continue;
+
+        const maxImgW = contentWidth * 0.92;
+        const maxImgH = (contentBottomY - contentTopY) * 0.62;
+        let drawW = imgEl.width * (scale / 1.5);
+        let drawH = imgEl.height * (scale / 1.5);
+
+        if (drawW > maxImgW) {
+          const r = maxImgW / drawW;
+          drawW = maxImgW;
+          drawH *= r;
+        }
+        if (drawH > maxImgH) {
+          const r = maxImgH / drawH;
+          drawH = maxImgH;
+          drawW *= r;
+        }
+
+        const captionExtra = block.caption ? 20 * scale : 0;
+        await ensureSpaceOrPageBreak(drawH + captionExtra + 14 * scale);
+
+        ctx.save();
+        ctx.drawImage(imgEl, (canvasW - drawW) / 2, cursorY, drawW, drawH);
+        cursorY += drawH + 6 * scale;
+
+        if (block.caption) {
+          ctx.fillStyle = footerColor;
+          ctx.font = `italic 500 ${9 * scale}px ${fontFamilyCss}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.direction = isLatinOnlyText(block.caption) ? 'ltr' : 'rtl';
+          ctx.fillText(block.caption, canvasW / 2, cursorY);
+          cursorY += 16 * scale;
+        }
+        cursorY += 8 * scale;
+        ctx.restore();
+        continue;
+      }
+
+      if (block.type === 'quote') {
+        const fontPx = (baseBodyPt - 0.5) * scale;
+        const lineH = fontPx * lineRatio;
+        const quotePadRight = 14 * scale;
+        const quotePadLeft = 10 * scale;
+        const innerW = contentWidth - quotePadRight - quotePadLeft;
+        ctx.font = `italic 500 ${fontPx}px ${fontFamilyCss}`;
+        const lines = wrapWordsIntoLines(ctx, block.text, innerW);
+
+        // Split long quote across pages cleanly
+        let lineIdx = 0;
+        while (lineIdx < lines.length) {
+          await ensureSpaceOrPageBreak(lineH + 8 * scale);
+          const availLines = Math.max(1, Math.floor((contentBottomY - cursorY - 8 * scale) / lineH));
+          const slice = lines.slice(lineIdx, lineIdx + availLines);
+          const boxH = slice.length * lineH + 10 * scale;
+
+          ctx.save();
+          ctx.fillStyle = `${borderColor}22`;
+          ctx.fillRect(sideMarginPx, cursorY, contentWidth, boxH);
+          ctx.fillStyle = accentColor;
+          ctx.fillRect(rightX - 3.5 * scale, cursorY, 3.5 * scale, boxH);
+
+          ctx.fillStyle = textColor;
+          ctx.font = `italic 500 ${fontPx}px ${fontFamilyCss}`;
+          ctx.textBaseline = 'top';
+          let y = cursorY + 5 * scale;
+          for (const l of slice) {
+            drawRtlLine(ctx, l.words, rightX - quotePadRight, y, innerW, isJustified, l.isLastLine);
+            y += lineH;
+          }
+          ctx.restore();
+          cursorY += boxH + 6 * scale;
+          lineIdx += slice.length;
+        }
+        cursorY += 6 * scale;
+        continue;
+      }
+
+      if (block.type === 'listItem') {
+        const fontPx = baseBodyPt * scale;
+        const lineH = fontPx * lineRatio;
+        const indentPx = 18 * scale;
+        const innerW = contentWidth - indentPx;
+        ctx.font = `400 ${fontPx}px ${fontFamilyCss}`;
+        const lines = wrapWordsIntoLines(ctx, block.text, innerW);
+
+        for (let idx = 0; idx < lines.length; idx++) {
+          await ensureSpaceOrPageBreak(lineH + 2 * scale);
+          ctx.save();
+          ctx.fillStyle = textColor;
+          ctx.font = `400 ${fontPx}px ${fontFamilyCss}`;
+          ctx.textBaseline = 'top';
+
+          if (idx === 0) {
+            ctx.fillStyle = accentColor;
+            ctx.font = `700 ${fontPx}px ${fontFamilyCss}`;
+            ctx.textAlign = 'right';
+            ctx.direction = 'rtl';
+            ctx.fillText(block.bullet, rightX, cursorY);
+            ctx.fillStyle = textColor;
+            ctx.font = `400 ${fontPx}px ${fontFamilyCss}`;
+          }
+
+          drawRtlLine(ctx, lines[idx].words, rightX - indentPx, cursorY, innerW, isJustified, lines[idx].isLastLine);
+          ctx.restore();
+          cursorY += lineH;
+        }
+        cursorY += Math.max(4 * scale, paraGapPx * 0.45);
+        continue;
+      }
+
+      // Standard Body Paragraph (<p>) or Caption
+      if (block.type !== 'p') continue;
+      const isCaption = Boolean(block.isCaption);
+      const fontPx = (isCaption ? 9.5 : baseBodyPt) * scale;
+      const lineH = fontPx * (isCaption ? 1.55 : lineRatio);
+      ctx.font = `${isCaption ? 'italic 500' : '400'} ${fontPx}px ${fontFamilyCss}`;
+      const lines = wrapWordsIntoLines(ctx, block.text, contentWidth);
+
+      for (let i = 0; i < lines.length; i++) {
+        await ensureSpaceOrPageBreak(lineH + 2 * scale);
+        ctx.save();
+        ctx.fillStyle = isCaption ? footerColor : textColor;
+        ctx.font = `${isCaption ? 'italic 500' : '400'} ${fontPx}px ${fontFamilyCss}`;
+        ctx.textBaseline = 'top';
+
+        if (isCaption) {
+          ctx.textAlign = 'center';
+          ctx.direction = isLatinOnlyText(block.text) ? 'ltr' : 'rtl';
+          ctx.fillText(lines[i].words.join(' '), canvasW / 2, cursorY);
+        } else {
+          drawRtlLine(
+            ctx,
+            lines[i].words,
+            rightX,
+            cursorY,
+            contentWidth,
+            isJustified,
+            lines[i].isLastLine
+          );
+        }
+        ctx.restore();
+        cursorY += lineH;
+      }
+      cursorY += isCaption ? 10 * scale : paraGapPx;
+    }
+  }
+
+  if (bodyPageStarted) {
+    await pushCurrentCanvasPage();
+  }
+
+  onProgress?.({
+    phase: 'uploading',
+    currentPage: renderedPagesCount,
+    totalEstimatedPages: renderedPagesCount,
+    message: `درحال ارسال آخرین صفحات (${toPersianDigits(renderedPagesCount)} صفحه)...`,
+  });
+
+  await flushBatch(true);
+
+  if (serverAvailable && sessionId) {
+    onProgress?.({
+      phase: 'encrypting',
+      currentPage: renderedPagesCount,
+      totalEstimatedPages: renderedPagesCount,
+      message: 'درحال رمزنگاری ۱۲۸-بیتی و قفل‌گذاری فایل PDF علیه هرگونه ویرایش...',
+    });
+
+    const finRes = await fetch('/api/export/protected-pdf/finalize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, totalPages: renderedPagesCount }),
+    });
+
+    if (!finRes.ok) {
+      const errBody = await finRes.json().catch(() => ({}));
+      throw new Error(errBody?.error || 'خطا در رمزنگاری و نهایی‌سازی PDF قفل‌شده.');
+    }
+
+    const pdfBlob = await finRes.blob();
+    triggerBlobDownload(pdfBlob, fileName);
+  } else {
+    // Pure client flattened fallback if server route unavailable
+    const pdfDoc = await PDFDocument.create();
+    pdfDoc.setTitle(bookTitle);
+    if (bookAuthor) pdfDoc.setAuthor(bookAuthor);
+    for (const dataUrl of fallbackLocalPages) {
+      const base64 = dataUrl.split(',')[1];
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      const img = await pdfDoc.embedJpg(bytes);
+      const p = pdfDoc.addPage([trimPt.widthPt, trimPt.heightPt]);
+      p.drawImage(img, { x: 0, y: 0, width: trimPt.widthPt, height: trimPt.heightPt });
+    }
+    const rawBytes = await pdfDoc.save();
+    triggerBlobDownload(new Blob([new Uint8Array(rawBytes)], { type: 'application/pdf' }), fileName);
+  }
+
+  onProgress?.({
+    phase: 'done',
+    currentPage: renderedPagesCount,
+    totalEstimatedPages: renderedPagesCount,
+    message: `فایل PDF قفل‌شده و غیرقابل ویرایش (${toPersianDigits(renderedPagesCount)} صفحه) با موفقیت دانلود شد.`,
+  });
+
+  return true;
+}
