@@ -66,9 +66,31 @@ function normalizeHex(hex: string | undefined, fallback: string): string {
   return fallback;
 }
 
+function stripIllegalXmlChars(input: string): string {
+  if (!input) return '';
+  // Remove XML 1.0 illegal control characters (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F, 0xFFFE, 0xFFFF)
+  // and unpaired UTF-16 surrogates that corrupt OOXML word/document.xml
+  let out = input.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
+  let clean = '';
+  for (let i = 0; i < out.length; i++) {
+    const code = out.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = out.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        clean += out[i] + out[i + 1];
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    clean += out[i];
+  }
+  return clean;
+}
+
 function decodeHtmlEntities(text: string): string {
   if (!text) return '';
-  return text
+  const decoded = text
     .replace(/&nbsp;/gi, ' ')
     .replace(/&zwnj;/gi, '\u200c')
     .replace(/&zwj;/gi, '\u200d')
@@ -83,8 +105,19 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&ndash;/gi, '–')
     .replace(/&#(\d+);/g, (_m, dec) => {
       const code = Number(dec);
-      return code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : '';
+      if (
+        code === 0x09 ||
+        code === 0x0a ||
+        code === 0x0d ||
+        (code >= 0x20 && code <= 0xd7ff) ||
+        (code >= 0xe000 && code <= 0xfffd) ||
+        (code >= 0x10000 && code <= 0x10ffff)
+      ) {
+        return String.fromCodePoint(code);
+      }
+      return '';
     });
+  return stripIllegalXmlChars(decoded);
 }
 
 function stripBookUrls(html: string): string {
@@ -192,16 +225,18 @@ function getImageDimensions(buf: Buffer): { width: number; height: number } {
 
 function getProportionalDocxSize(buf: Buffer): { width: number; height: number } {
   const orig = getImageDimensions(buf);
-  const ratio = orig.width / Math.max(1, orig.height);
-  let targetW = Math.min(460, Math.max(160, orig.width));
+  const safeW = Number.isFinite(orig.width) && orig.width > 0 ? orig.width : 440;
+  const safeH = Number.isFinite(orig.height) && orig.height > 0 ? orig.height : 280;
+  const ratio = Math.max(0.15, Math.min(6, safeW / Math.max(1, safeH)));
+  let targetW = Math.min(460, Math.max(160, safeW));
   let targetH = Math.round(targetW / ratio);
   if (targetH > 480) {
     targetH = 480;
     targetW = Math.round(targetH * ratio);
   }
   return {
-    width: Math.max(80, targetW),
-    height: Math.max(60, targetH),
+    width: Math.max(60, Math.min(520, Number.isFinite(targetW) ? Math.round(targetW) : 360)),
+    height: Math.max(40, Math.min(540, Number.isFinite(targetH) ? Math.round(targetH) : 240)),
   };
 }
 
@@ -1016,22 +1051,26 @@ async function generateDocxBufferForRequest(
         const blocks = extractHtmlBlocks(chunkHtml);
         for (const blk of blocks) {
           if (blk.kind === 'img' && blk.imageDataUrl) {
-            const norm = await normalizeImageBufferForDocx(blk.imageDataUrl);
-            if (norm) {
-              const size = getProportionalDocxSize(norm.buffer);
-              docChildren.push(
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  spacing: { before: 220, after: 220 },
-                  children: [
-                    new ImageRun({
-                      data: norm.buffer,
-                      transformation: size,
-                      type: norm.type,
-                    } as any),
-                  ],
-                })
-              );
+            try {
+              const norm = await normalizeImageBufferForDocx(blk.imageDataUrl);
+              if (norm && norm.buffer && norm.buffer.length > 16) {
+                const size = getProportionalDocxSize(norm.buffer);
+                docChildren.push(
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    spacing: { before: 220, after: 220 },
+                    children: [
+                      new ImageRun({
+                        data: norm.buffer,
+                        transformation: size,
+                        type: norm.type,
+                      } as any),
+                    ],
+                  })
+                );
+              }
+            } catch (imgErr: any) {
+              console.warn('[DOCX ImageRun Skip]:', imgErr?.message || imgErr);
             }
             continue;
           }
@@ -1174,7 +1213,25 @@ async function generateDocxBufferForRequest(
       }
     }
 
-    const marginTwips = design.pageMargin === 'compact' ? 1080 : design.pageMargin === 'generous' ? 1800 : 1440;
+    if (docChildren.length === 0) {
+      docChildren.push(
+        new Paragraph({
+          alignment: AlignmentType.START,
+          bidirectional: true,
+          children: [
+            new TextRun({
+              text: stripIllegalXmlChars(cleanTitle || 'کتاب ترجمه شده'),
+              font: fontDef,
+              size: bodyDocxSize,
+              color: textColor,
+              rightToLeft: true,
+            }),
+          ],
+        })
+      );
+    }
+
+    const marginTwips = design.pageMargin === 'compact' ? 850 : design.pageMargin === 'generous' ? 1440 : 1080;
 
     const doc = new Document({
       styles: {
@@ -1329,22 +1386,69 @@ interface DocxExportJob {
   createdAt: number;
 }
 
-const docxJobs = new Map<string, DocxExportJob>();
-const DOCX_JOB_TTL_MS = 15 * 60 * 1000;
+const DOCX_JOBS_DIR = path.join(os.tmpdir(), 'bt_docx_jobs');
+const DOCX_JOB_TTL_MS = 20 * 60 * 1000;
 const DOCX_JOB_ID_REGEX = /^[a-f0-9]{24,32}$/;
 
+function ensureDocxJobsDir() {
+  try {
+    if (!fs.existsSync(DOCX_JOBS_DIR)) {
+      fs.mkdirSync(DOCX_JOBS_DIR, { recursive: true });
+    }
+  } catch {}
+}
+
+function getDocxJobMetaPath(jobId: string): string {
+  return path.join(DOCX_JOBS_DIR, `${jobId}.json`);
+}
+
+function writeDocxJobMeta(job: DocxExportJob) {
+  try {
+    ensureDocxJobsDir();
+    const metaPath = getDocxJobMetaPath(job.id);
+    const tmpPath = `${metaPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(job), 'utf8');
+    fs.renameSync(tmpPath, metaPath);
+  } catch (err) {
+    console.warn('[DOCX Job Meta Write Warning]:', err);
+  }
+}
+
+function readDocxJobMeta(jobId: string): DocxExportJob | null {
+  try {
+    const metaPath = getDocxJobMetaPath(jobId);
+    if (!fs.existsSync(metaPath)) return null;
+    const raw = fs.readFileSync(metaPath, 'utf8');
+    return JSON.parse(raw) as DocxExportJob;
+  } catch {
+    return null;
+  }
+}
+
 function cleanupExpiredDocxJobs() {
-  const now = Date.now();
-  for (const [id, job] of docxJobs.entries()) {
-    if (now - job.createdAt > DOCX_JOB_TTL_MS) {
-      if (job.filePath) {
+  try {
+    ensureDocxJobsDir();
+    const now = Date.now();
+    const files = fs.readdirSync(DOCX_JOBS_DIR);
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const metaPath = path.join(DOCX_JOBS_DIR, file);
+      try {
+        const job = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as DocxExportJob;
+        if (now - (job.createdAt || 0) > DOCX_JOB_TTL_MS) {
+          if (job.filePath && fs.existsSync(job.filePath)) {
+            fs.unlinkSync(job.filePath);
+          }
+          fs.unlinkSync(metaPath);
+        }
+      } catch {
         try {
-          if (fs.existsSync(job.filePath)) fs.unlinkSync(job.filePath);
+          const stat = fs.statSync(metaPath);
+          if (now - stat.mtimeMs > DOCX_JOB_TTL_MS) fs.unlinkSync(metaPath);
         } catch {}
       }
-      docxJobs.delete(id);
     }
-  }
+  } catch {}
 }
 
 export async function handleStartDocxExportJob(req: express.Request, res: express.Response) {
@@ -1376,16 +1480,22 @@ export async function handleStartDocxExportJob(req: express.Request, res: expres
       message: 'در حال آماده‌سازی تولید فایل Word در سرور...',
       createdAt: Date.now(),
     };
-    docxJobs.set(jobId, job);
+    writeDocxJobMeta(job);
 
     // Run heavy DOCX generation asynchronously so HTTP response returns immediately (zero proxy timeout)
     setImmediate(async () => {
       try {
+        let lastWrittenPct = -1;
         const result = await generateDocxBufferForRequest(body, reqUser, (pct, msg) => {
           job.progressPercent = pct;
           job.message = msg;
+          if (pct - lastWrittenPct >= 5 || pct >= 85) {
+            lastWrittenPct = pct;
+            writeDocxJobMeta(job);
+          }
         });
-        const tmpFilePath = path.join(os.tmpdir(), `bt_docx_${jobId}.docx`);
+        ensureDocxJobsDir();
+        const tmpFilePath = path.join(DOCX_JOBS_DIR, `${jobId}.docx`);
         fs.writeFileSync(tmpFilePath, result.buffer);
         job.filePath = tmpFilePath;
         job.cleanTitle = result.cleanTitle;
@@ -1394,11 +1504,13 @@ export async function handleStartDocxExportJob(req: express.Request, res: expres
         job.progressPercent = 100;
         job.message = 'فایل Word با موفقیت آماده شد.';
         job.status = 'completed';
+        writeDocxJobMeta(job);
       } catch (err: any) {
         console.error(`[Export Docx Job ${jobId} Error]:`, err);
         job.status = 'failed';
         job.error = err?.message || 'خطا در ساخت فایل Word در سرور';
         job.message = job.error || 'خطا در ساخت فایل Word';
+        writeDocxJobMeta(job);
       }
     });
 
@@ -1420,7 +1532,7 @@ export function handleGetDocxExportJobStatus(req: express.Request, res: express.
   if (!DOCX_JOB_ID_REGEX.test(jobId)) {
     return res.status(400).json({ error: 'شناسه عملیات نامعتبر است.' });
   }
-  const job = docxJobs.get(jobId);
+  const job = readDocxJobMeta(jobId);
   if (!job) {
     return res.status(404).json({ error: 'عملیات خروجی یافت نشد یا منقضی شده است.' });
   }
@@ -1446,7 +1558,7 @@ export function handleDownloadDocxExportJob(req: express.Request, res: express.R
   if (!DOCX_JOB_ID_REGEX.test(jobId)) {
     return res.status(400).json({ error: 'شناسه عملیات نامعتبر است.' });
   }
-  const job = docxJobs.get(jobId);
+  const job = readDocxJobMeta(jobId);
   if (!job || job.status !== 'completed' || !job.filePath || !fs.existsSync(job.filePath)) {
     return res.status(404).json({ error: 'فایل Word آماده نشده یا منقضی شده است.' });
   }

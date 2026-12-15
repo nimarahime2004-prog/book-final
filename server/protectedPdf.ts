@@ -31,6 +31,18 @@ interface PageEntryMeta {
   heightPt: number;
 }
 
+interface FinalizeJobStatus {
+  sessionId: string;
+  status: 'processing' | 'completed' | 'failed';
+  progressPercent: number;
+  message: string;
+  error?: string;
+  isEncrypted?: boolean;
+  sizeBytes?: number;
+  fileName?: string;
+  updatedAt: number;
+}
+
 function getSessionDir(sessionId: string): string {
   return path.join(os.tmpdir(), `protected-pdf-${sessionId}`);
 }
@@ -50,8 +62,179 @@ function scheduleCleanup(sessionDir: string) {
   }
 }
 
+function cleanupStaleSessions() {
+  try {
+    const tmpRoot = os.tmpdir();
+    const now = Date.now();
+    const entries = fs.readdirSync(tmpRoot);
+    for (const entry of entries) {
+      if (!entry.startsWith('protected-pdf-')) continue;
+      const fullPath = path.join(tmpRoot, entry);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isDirectory() && now - stat.mtimeMs > SESSION_TTL_MS) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function writeStatusAtomic(sessionDir: string, status: FinalizeJobStatus) {
+  try {
+    const statusPath = path.join(sessionDir, 'status.json');
+    const tmpPath = `${statusPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(status), 'utf8');
+    fs.renameSync(tmpPath, statusPath);
+  } catch {}
+}
+
+function readStatus(sessionDir: string): FinalizeJobStatus | null {
+  try {
+    const statusPath = path.join(sessionDir, 'status.json');
+    if (!fs.existsSync(statusPath)) return null;
+    return JSON.parse(fs.readFileSync(statusPath, 'utf8')) as FinalizeJobStatus;
+  } catch {
+    return null;
+  }
+}
+
+async function buildAndEncryptProtectedPdf(
+  sessionDir: string,
+  onProgress?: (percent: number, message: string) => void
+): Promise<{
+  finalPdfPath: string;
+  fileName: string;
+  sizeBytes: number;
+  isEncrypted: boolean;
+}> {
+  const metaRaw = await fs.promises.readFile(path.join(sessionDir, 'meta.json'), 'utf8');
+  const meta: SessionMeta = JSON.parse(metaRaw);
+
+  const files = await fs.promises.readdir(sessionDir);
+  const pageMetaFiles = files
+    .filter((f) => /^page_\d+\.json$/.test(f))
+    .sort((a, b) => a.localeCompare(b));
+
+  if (pageMetaFiles.length === 0) {
+    throw new Error('هیچ صفحه‌ای برای ساخت PDF ارسال نشده است.');
+  }
+
+  onProgress?.(10, `در حال تجمیع ${pageMetaFiles.length} صفحه در سند PDF...`);
+
+  const pdfDoc = await PDFDocument.create();
+  if (meta.title) pdfDoc.setTitle(meta.title);
+  if (meta.author) pdfDoc.setAuthor(meta.author);
+  if (meta.subject) pdfDoc.setSubject(meta.subject);
+  pdfDoc.setCreator('Book Export Studio');
+  pdfDoc.setProducer('Protected Read-Only Book Publisher');
+
+  let embeddedPagesCount = 0;
+  for (let i = 0; i < pageMetaFiles.length; i++) {
+    const mf = pageMetaFiles[i];
+    if (i > 0 && i % 8 === 0) {
+      const pct = Math.min(68, 12 + Math.round((i / pageMetaFiles.length) * 56));
+      onProgress?.(pct, `در حال چیدمان صفحه ${i + 1} از ${pageMetaFiles.length}...`);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    try {
+      const entryRaw = await fs.promises.readFile(path.join(sessionDir, mf), 'utf8');
+      const entry: PageEntryMeta = JSON.parse(entryRaw);
+      const imgPath = path.join(sessionDir, entry.file);
+      if (!fs.existsSync(imgPath)) continue;
+
+      const imgBytes = await fs.promises.readFile(imgPath);
+      if (imgBytes.length < 32) continue;
+
+      const embeddedImg =
+        entry.ext === 'png'
+          ? await pdfDoc.embedPng(imgBytes)
+          : await pdfDoc.embedJpg(imgBytes);
+
+      const widthPt = entry.widthPt > 50 ? entry.widthPt : meta.defaultWidthPt;
+      const heightPt = entry.heightPt > 50 ? entry.heightPt : meta.defaultHeightPt;
+
+      const page = pdfDoc.addPage([widthPt, heightPt]);
+      page.drawImage(embeddedImg, {
+        x: 0,
+        y: 0,
+        width: widthPt,
+        height: heightPt,
+      });
+      embeddedPagesCount++;
+
+      // Immediately release source page image to keep temp disk footprint tiny on 100-400p books
+      await fs.promises.unlink(imgPath).catch(() => {});
+    } catch (pageErr: any) {
+      console.warn(`[Protected PDF Skip Page ${mf}]:`, pageErr?.message || pageErr);
+    }
+  }
+
+  if (embeddedPagesCount === 0) {
+    throw new Error('هیچ صفحه معتبری برای تولید PDF قفل‌شده یافت نشد.');
+  }
+
+  onProgress?.(74, 'در حال بسته‌بندی فایل PDF اولیه...');
+  const rawPdfBytes = await pdfDoc.save({ useObjectStreams: false });
+  const rawPdfPath = path.join(sessionDir, 'raw.pdf');
+  const lockedPdfPath = path.join(sessionDir, 'locked.pdf');
+  const finalPdfPath = path.join(sessionDir, 'final.pdf');
+  await fs.promises.writeFile(rawPdfPath, rawPdfBytes);
+
+  let isEncrypted = false;
+  onProgress?.(84, 'در حال اعمال رمزنگاری ۱۲۸-بیتی و قفل‌گذاری غیرقابل ویرایش...');
+
+  const ownerPassword = crypto.randomBytes(20).toString('hex');
+  try {
+    await execFileAsync(
+      'gs',
+      [
+        '-q',
+        '-dNOPAUSE',
+        '-dBATCH',
+        '-sDEVICE=pdfwrite',
+        '-dCompatibilityLevel=1.4',
+        `-sOwnerPassword=${ownerPassword}`,
+        '-dEncryptionR=3',
+        '-dKeyLength=128',
+        '-dPermissions=-3900',
+        `-sOutputFile=${lockedPdfPath}`,
+        rawPdfPath,
+      ],
+      { timeout: 240_000, maxBuffer: 2 * 1024 * 1024 }
+    );
+
+    if (fs.existsSync(lockedPdfPath)) {
+      const stat = await fs.promises.stat(lockedPdfPath);
+      if (stat.size > 500) {
+        await fs.promises.rename(lockedPdfPath, finalPdfPath);
+        await fs.promises.unlink(rawPdfPath).catch(() => {});
+        isEncrypted = true;
+      }
+    }
+  } catch (gsErr: any) {
+    console.warn('Ghostscript encryption fallback (flattened rasterized PDF still non-editable):', gsErr?.message || gsErr);
+  }
+
+  if (!isEncrypted) {
+    await fs.promises.rename(rawPdfPath, finalPdfPath);
+  }
+
+  const finalStat = await fs.promises.stat(finalPdfPath);
+  onProgress?.(100, 'فایل PDF قفل‌شده و غیرقابل ویرایش آماده دانلود است.');
+
+  return {
+    finalPdfPath,
+    fileName: meta.fileName || 'book-protected.pdf',
+    sizeBytes: finalStat.size,
+    isEncrypted,
+  };
+}
+
 export async function handleStartProtectedPdf(req: Request, res: Response) {
   try {
+    cleanupStaleSessions();
     const body = req.body || {};
     const sessionId = crypto.randomBytes(16).toString('hex');
     const sessionDir = getSessionDir(sessionId);
@@ -134,6 +317,9 @@ export async function handleAppendProtectedPdfPages(req: Request, res: Response)
 }
 
 export async function handleFinalizeProtectedPdf(req: Request, res: Response) {
+  req.setTimeout(300_000);
+  res.setTimeout(300_000);
+
   const body = req.body || {};
   const sessionId = validateSessionId(body.sessionId);
   if (!sessionId) {
@@ -145,107 +331,147 @@ export async function handleFinalizeProtectedPdf(req: Request, res: Response) {
     return res.status(404).json({ error: 'جلسه ساخت PDF یافت نشد.' });
   }
 
-  try {
-    const metaRaw = await fs.promises.readFile(path.join(sessionDir, 'meta.json'), 'utf8');
-    const meta: SessionMeta = JSON.parse(metaRaw);
-
-    const files = await fs.promises.readdir(sessionDir);
-    const pageMetaFiles = files
-      .filter((f) => /^page_\d+\.json$/.test(f))
-      .sort((a, b) => a.localeCompare(b));
-
-    if (pageMetaFiles.length === 0) {
-      return res.status(400).json({ error: 'هیچ صفحه‌ای برای ساخت PDF ارسال نشده است.' });
+  // Async background finalize mode (prevents Nginx 60s timeout on 100-400+ page books)
+  if (body.async === true) {
+    const existing = readStatus(sessionDir);
+    if (existing && (existing.status === 'processing' || existing.status === 'completed')) {
+      return res.status(202).json({ success: true, ...existing });
     }
 
-    const pdfDoc = await PDFDocument.create();
-    if (meta.title) pdfDoc.setTitle(meta.title);
-    if (meta.author) pdfDoc.setAuthor(meta.author);
-    if (meta.subject) pdfDoc.setSubject(meta.subject);
-    pdfDoc.setCreator('Book Export Studio');
-    pdfDoc.setProducer('Protected Read-Only Book Publisher');
+    const initialStatus: FinalizeJobStatus = {
+      sessionId,
+      status: 'processing',
+      progressPercent: 5,
+      message: 'در حال شروع رمزنگاری و ساخت نهایی PDF قفل‌شده...',
+      updatedAt: Date.now(),
+    };
+    writeStatusAtomic(sessionDir, initialStatus);
 
-    for (const mf of pageMetaFiles) {
-      const entryRaw = await fs.promises.readFile(path.join(sessionDir, mf), 'utf8');
-      const entry: PageEntryMeta = JSON.parse(entryRaw);
-      const imgPath = path.join(sessionDir, entry.file);
-      if (!fs.existsSync(imgPath)) continue;
+    setImmediate(async () => {
+      try {
+        const result = await buildAndEncryptProtectedPdf(sessionDir, (pct, msg) => {
+          writeStatusAtomic(sessionDir, {
+            sessionId,
+            status: 'processing',
+            progressPercent: pct,
+            message: msg,
+            updatedAt: Date.now(),
+          });
+        });
 
-      const imgBytes = await fs.promises.readFile(imgPath);
-      const embeddedImg =
-        entry.ext === 'png'
-          ? await pdfDoc.embedPng(imgBytes)
-          : await pdfDoc.embedJpg(imgBytes);
-
-      const widthPt = entry.widthPt > 50 ? entry.widthPt : meta.defaultWidthPt;
-      const heightPt = entry.heightPt > 50 ? entry.heightPt : meta.defaultHeightPt;
-
-      const page = pdfDoc.addPage([widthPt, heightPt]);
-      page.drawImage(embeddedImg, {
-        x: 0,
-        y: 0,
-        width: widthPt,
-        height: heightPt,
-      });
-
-      // Immediately release source file from disk to minimize temp footprint on large books
-      await fs.promises.unlink(imgPath).catch(() => {});
-    }
-
-    const rawPdfBytes = await pdfDoc.save({ useObjectStreams: false });
-    const rawPdfPath = path.join(sessionDir, 'raw.pdf');
-    const lockedPdfPath = path.join(sessionDir, 'locked.pdf');
-    await fs.promises.writeFile(rawPdfPath, rawPdfBytes);
-
-    let outputBuffer: Buffer = Buffer.from(rawPdfBytes);
-    let isEncrypted = false;
-
-    const ownerPassword = crypto.randomBytes(20).toString('hex');
-    try {
-      await execFileAsync(
-        'gs',
-        [
-          '-q',
-          '-dNOPAUSE',
-          '-dBATCH',
-          '-sDEVICE=pdfwrite',
-          '-dCompatibilityLevel=1.4',
-          `-sOwnerPassword=${ownerPassword}`,
-          '-dEncryptionR=3',
-          '-dKeyLength=128',
-          '-dPermissions=-3900',
-          `-sOutputFile=${lockedPdfPath}`,
-          rawPdfPath,
-        ],
-        { timeout: 180000, maxBuffer: 1024 * 1024 }
-      );
-
-      if (fs.existsSync(lockedPdfPath)) {
-        const lockedBytes = await fs.promises.readFile(lockedPdfPath);
-        if (lockedBytes.length > 500) {
-          outputBuffer = lockedBytes;
-          isEncrypted = true;
-        }
+        writeStatusAtomic(sessionDir, {
+          sessionId,
+          status: 'completed',
+          progressPercent: 100,
+          message: 'فایل PDF قفل‌شده آماده دانلود است.',
+          isEncrypted: result.isEncrypted,
+          sizeBytes: result.sizeBytes,
+          fileName: result.fileName,
+          updatedAt: Date.now(),
+        });
+      } catch (err: any) {
+        console.error(`[Protected PDF Async Finalize ${sessionId} Error]:`, err);
+        writeStatusAtomic(sessionDir, {
+          sessionId,
+          status: 'failed',
+          progressPercent: 0,
+          message: err?.message || 'خطا در رمزنگاری و نهایی‌سازی PDF قفل‌شده.',
+          error: err?.message || 'خطا در رمزنگاری و نهایی‌سازی PDF قفل‌شده.',
+          updatedAt: Date.now(),
+        });
       }
-    } catch (gsErr: any) {
-      console.warn('Ghostscript encryption fallback (flattened rasterized PDF still non-editable):', gsErr?.message || gsErr);
-    }
+    });
 
-    const safeFileName = (meta.fileName || 'book-protected.pdf').replace(/["\r\n]/g, '');
+    return res.status(202).json({ success: true, ...initialStatus });
+  }
+
+  // Synchronous direct mode (backward compatibility)
+  try {
+    const result = await buildAndEncryptProtectedPdf(sessionDir);
+    const safeFileName = (result.fileName || 'book-protected.pdf').replace(/["\r\n]/g, '');
     const encodedFileName = encodeURIComponent(safeFileName);
+
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="book-protected.pdf"; filename*=UTF-8''${encodedFileName}`
     );
-    res.setHeader('Content-Length', String(outputBuffer.length));
-    res.setHeader('X-PDF-Protected', isEncrypted ? 'encrypted-128bit-rasterized' : 'rasterized');
+    res.setHeader('Content-Length', String(result.sizeBytes));
+    res.setHeader('X-PDF-Protected', result.isEncrypted ? 'encrypted-128bit-rasterized' : 'rasterized');
 
-    return res.send(outputBuffer);
+    const stream = fs.createReadStream(result.finalPdfPath);
+    stream.on('close', () => {
+      fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    });
+    stream.on('error', (err) => {
+      console.error('Protected PDF stream error:', err);
+      fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'خطا در ارسال فایل PDF قفل‌شده.' });
+      } else {
+        res.end();
+      }
+    });
+    return stream.pipe(res);
   } catch (err: any) {
     console.error('Protected PDF finalize error:', err);
-    return res.status(500).json({ error: err?.message || 'خطا در نهایی‌سازی PDF قفل‌شده.' });
-  } finally {
     await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    return res.status(500).json({ error: err?.message || 'خطا در نهایی‌سازی PDF قفل‌شده.' });
   }
+}
+
+export function handleGetProtectedPdfStatus(req: Request, res: Response) {
+  const sessionId = validateSessionId(req.params.sessionId);
+  if (!sessionId) {
+    return res.status(400).json({ error: 'شناسه جلسه نامعتبر است.' });
+  }
+  const sessionDir = getSessionDir(sessionId);
+  const status = readStatus(sessionDir);
+  if (!status) {
+    return res.status(404).json({ error: 'وضعیت ساخت PDF قفل‌شده یافت نشد یا منقضی شده است.' });
+  }
+  return res.json(status);
+}
+
+export function handleDownloadProtectedPdf(req: Request, res: Response) {
+  const sessionId = validateSessionId(req.params.sessionId);
+  if (!sessionId) {
+    return res.status(400).json({ error: 'شناسه جلسه نامعتبر است.' });
+  }
+  const sessionDir = getSessionDir(sessionId);
+  const status = readStatus(sessionDir);
+  const finalPdfPath = path.join(sessionDir, 'final.pdf');
+
+  if (!status || status.status !== 'completed' || !fs.existsSync(finalPdfPath)) {
+    return res.status(404).json({ error: 'فایل PDF قفل‌شده آماده نشده یا منقضی شده است.' });
+  }
+
+  const safeFileName = (status.fileName || 'book-protected.pdf').replace(/["\r\n]/g, '');
+  const encodedFileName = encodeURIComponent(safeFileName);
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="book-protected.pdf"; filename*=UTF-8''${encodedFileName}`
+  );
+  if (status.sizeBytes) {
+    res.setHeader('Content-Length', String(status.sizeBytes));
+  }
+  res.setHeader('X-PDF-Protected', status.isEncrypted ? 'encrypted-128bit-rasterized' : 'rasterized');
+
+  const stream = fs.createReadStream(finalPdfPath);
+  stream.on('error', (err) => {
+    console.error('[Download Protected PDF Stream Error]:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'خطا در ارسال فایل PDF قفل‌شده.' });
+    } else {
+      res.end();
+    }
+  });
+  res.on('finish', () => {
+    // Allow brief grace window in case of browser range retry, then clean up
+    setTimeout(() => {
+      fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    }, 60_000).unref?.();
+  });
+  return stream.pipe(res);
 }

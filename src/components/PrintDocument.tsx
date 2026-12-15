@@ -136,12 +136,19 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
 
   const horizontalMarginMm =
     design.pageMargin === 'compact'
-      ? 16
+      ? 9
       : design.pageMargin === 'generous'
-      ? 28
-      : 22;
+      ? 17
+      : 12;
 
-  const horizontalPaddingStyle = `${horizontalMarginMm}mm`;
+  const hasChapterFrame =
+    design.borderStyle === 'ornate_spiritual' ||
+    design.borderStyle === 'double_classic' ||
+    design.borderStyle === 'thin_modern';
+
+  // Keep total side margin balanced even when a decorative frame is enabled (avoids double-padding squeeze)
+  const wrapperHorizontalMm = hasChapterFrame ? Math.max(6, horizontalMarginMm - 3) : horizontalMarginMm;
+  const horizontalPaddingStyle = `${wrapperHorizontalMm}mm`;
   const paragraphSpacingClass = `p-spacing-${design.paragraphSpacing || 'normal'}`;
   const isJustified = design.textAlignment !== 'right';
   const textAlignClass = isJustified ? 'book-align-both' : 'book-align-right';
@@ -161,33 +168,25 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
       size: ${pageSizeCss};
       margin: ${topMarginMm}mm 0mm ${bottomMarginMm}mm 0mm !important;
       background: ${pageBgColor};
-      @top-left {
-        ${showRunningHeader && headerLabel ? `content: ""; width: ${horizontalMarginMm}mm;` : 'content: none !important;'}
-      }
-      @top-right {
-        ${showRunningHeader && headerLabel ? `content: ""; width: ${horizontalMarginMm}mm;` : 'content: none !important;'}
-      }
+      @top-left { content: none !important; border: none !important; }
+      @top-right { content: none !important; border: none !important; }
       @top-center {
         ${
           showRunningHeader && headerLabel
-            ? `content: "${headerLabel}"; width: 100%; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${headerColor}; vertical-align: bottom; padding-bottom: 2.5mm; margin-bottom: 1.5mm; border-bottom: 0.75pt solid ${borderColor};`
+            ? `content: "${headerLabel}"; width: 100%; margin-left: ${horizontalMarginMm}mm; margin-right: ${horizontalMarginMm}mm; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${headerColor}; vertical-align: bottom; padding-bottom: 2.5mm; margin-bottom: 1.5mm; border-bottom: 0.75pt solid ${borderColor};`
             : 'content: none !important; border: none !important;'
         }
       }
-      @bottom-left {
-        ${showRunningFooter ? `content: ""; width: ${horizontalMarginMm}mm;` : 'content: none !important;'}
-      }
-      @bottom-right {
-        ${showRunningFooter ? `content: ""; width: ${horizontalMarginMm}mm;` : 'content: none !important;'}
-      }
+      @bottom-left { content: none !important; border: none !important; }
+      @bottom-right { content: none !important; border: none !important; }
       @bottom-center {
         ${
           hasFooterText && showPageNumbers
-            ? `content: "${footerLabel}  •  صفحه " counter(page); width: 100%; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${footerColor}; vertical-align: top; padding-top: 2.5mm; margin-top: 1.5mm; border-top: 0.75pt solid ${borderColor};`
+            ? `content: "${footerLabel}  •  صفحه " counter(page); width: 100%; margin-left: ${horizontalMarginMm}mm; margin-right: ${horizontalMarginMm}mm; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${footerColor}; vertical-align: top; padding-top: 2.5mm; margin-top: 1.5mm; border-top: 0.75pt solid ${borderColor};`
             : hasFooterText
-            ? `content: "${footerLabel}"; width: 100%; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${footerColor}; vertical-align: top; padding-top: 2.5mm; margin-top: 1.5mm; border-top: 0.75pt solid ${borderColor};`
+            ? `content: "${footerLabel}"; width: 100%; margin-left: ${horizontalMarginMm}mm; margin-right: ${horizontalMarginMm}mm; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${footerColor}; vertical-align: top; padding-top: 2.5mm; margin-top: 1.5mm; border-top: 0.75pt solid ${borderColor};`
             : showPageNumbers
-            ? `content: "صفحه " counter(page); width: 100%; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${footerColor}; vertical-align: top; padding-top: 2.5mm; margin-top: 1.5mm; border-top: 0.75pt solid ${borderColor};`
+            ? `content: "صفحه " counter(page); width: 100%; margin-left: ${horizontalMarginMm}mm; margin-right: ${horizontalMarginMm}mm; font-family: '${fontFamily}', 'Vazirmatn', Tahoma, sans-serif; font-size: 8.5pt; color: ${footerColor}; vertical-align: top; padding-top: 2.5mm; margin-top: 1.5mm; border-top: 0.75pt solid ${borderColor};`
             : 'content: none !important; border: none !important;'
         }
       }
@@ -243,7 +242,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
         aria-hidden="true"
       />
 
-      {/* Watermark Layer rendered as inline vector <svg> with baked rgba fill so Chrome ALWAYS prints it with exact Persian fonts even when Background Graphics is OFF */}
+      {/* Watermark Layer rendered as inline vector <svg> with <g transform> rotation so Chromium ALWAYS prints it diagonally with exact Persian fonts */}
       {design.watermarkText?.trim() && (() => {
         const rawWm = design.watermarkText.trim();
         const hex = (heading1Color || textColor || '#334155').replace('#', '');
@@ -252,7 +251,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
         const g = parseInt(normHex.slice(2, 4), 16) || 65;
         const b = parseInt(normHex.slice(4, 6), 16) || 85;
         const isLatin = /[A-Za-z]/.test(rawWm) && !/[\u0600-\u06FF]/.test(rawWm);
-        const fontSizeSvg = rawWm.length > 26 ? 34 : rawWm.length > 16 ? 44 : 56;
+        const fontSizeSvg = rawWm.length > 26 ? 34 : rawWm.length > 16 ? 46 : 62;
         return (
           <div className="print-watermark-layer" aria-hidden="true">
             <svg
@@ -261,20 +260,21 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
               preserveAspectRatio="xMidYMid meet"
               xmlns="http://www.w3.org/2000/svg"
             >
-              <text
-                x="400"
-                y="560"
-                textAnchor="middle"
-                dominantBaseline="middle"
-                direction={isLatin ? 'ltr' : 'rtl'}
-                transform="rotate(-42 400 560)"
-                fontFamily={`'${fontFamily}', 'Vazirmatn', Tahoma, sans-serif`}
-                fontSize={fontSizeSvg}
-                fontWeight="700"
-                fill={`rgba(${r}, ${g}, ${b}, 0.18)`}
-              >
-                {rawWm}
-              </text>
+              <g transform="translate(400 560) rotate(-42)">
+                <text
+                  x="0"
+                  y="0"
+                  textAnchor="middle"
+                  dominantBaseline="middle"
+                  direction={isLatin ? 'ltr' : 'rtl'}
+                  fontFamily={`'${fontFamily}', 'Vazirmatn', Tahoma, sans-serif`}
+                  fontSize={fontSizeSvg}
+                  fontWeight="700"
+                  fill={`rgba(${r}, ${g}, ${b}, 0.16)`}
+                >
+                  {rawWm}
+                </text>
+              </g>
             </svg>
           </div>
         );
@@ -466,13 +466,13 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
             return (
               <div
                 key={`${chapter.chapterKey}_${idx}`}
-                className={`book-chapter-break ${design.continuousFlow === false && idx > 0 ? 'force-page-break' : ''} pt-4 ${
+                className={`book-chapter-break ${design.continuousFlow === false && idx > 0 ? 'force-page-break' : ''} pt-2 ${
                   design.borderStyle === 'ornate_spiritual'
-                    ? 'p-6 rounded-2xl border-2 border-double my-4'
+                    ? 'px-3 py-3 rounded-xl border-2 border-double my-3'
                     : design.borderStyle === 'double_classic'
-                    ? 'p-6 rounded-xl border-4 border-double my-4'
+                    ? 'px-3 py-3 rounded-xl border-4 border-double my-3'
                     : design.borderStyle === 'thin_modern'
-                    ? 'p-6 rounded-xl border my-4'
+                    ? 'px-3 py-3 rounded-xl border my-3'
                     : ''
                 }`}
                 style={{

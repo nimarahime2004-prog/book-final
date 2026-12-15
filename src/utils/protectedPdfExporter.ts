@@ -1,6 +1,7 @@
 import { PDFDocument } from 'pdf-lib';
 import type { BookProject } from '../types.ts';
 import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../constants/themes.ts';
+import { resolveApiUrl } from './aiClient.ts';
 import {
   cleanChapterTitle,
   extractLeadingCoverImageFromChapters,
@@ -73,14 +74,56 @@ async function ensureFontsLoaded(fontFamily?: string) {
   }
 }
 
+function getAuthHeaders(withJson = false): Record<string, string> {
+  const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') || '' : '';
+  const headers: Record<string, string> = {};
+  if (withJson) headers['Content-Type'] = 'application/json';
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  return headers;
+}
+
+/**
+ * Loads an image safely into an HTMLImageElement without tainting the HTML5 Canvas
+ * (fetches relative /api/book-assets/... and remote URLs via Blob URL so canvas.toDataURL NEVER throws SecurityError).
+ */
 async function loadImageElement(src: string): Promise<HTMLImageElement | null> {
   if (!src) return null;
+  const trimmed = src.trim();
+  let objectUrlToRevoke: string | null = null;
+  let effectiveSrc = trimmed;
+
+  if (!trimmed.startsWith('data:image/') && !trimmed.startsWith('blob:')) {
+    try {
+      const fetchUrl = trimmed.startsWith('/') ? resolveApiUrl(trimmed) : trimmed;
+      const res = await fetch(fetchUrl, {
+        headers: trimmed.startsWith('/') ? getAuthHeaders(false) : undefined,
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size < 16) return null;
+      objectUrlToRevoke = URL.createObjectURL(blob);
+      effectiveSrc = objectUrlToRevoke;
+    } catch {
+      return null;
+    }
+  }
+
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = src;
+    img.onload = () => {
+      if (objectUrlToRevoke) {
+        setTimeout(() => URL.revokeObjectURL(objectUrlToRevoke!), 5000);
+      }
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke);
+      }
+      resolve(null);
+    };
+    img.src = effectiveSrc;
   });
 }
 
@@ -649,9 +692,42 @@ export async function downloadProtectedPdf(
 
   await ensureFontsLoaded(design.fontFamily);
 
+  // Ensure chunks are loaded from server if modal was opened on a lightweight shelf metadata item
+  let effectiveChunks = project.chunks || [];
+  const hasAnyTranslatedLocal = effectiveChunks.some(
+    (c) => c && c.translatedHtml && c.translatedHtml.trim().length > 0
+  );
+  if (
+    !hasAnyTranslatedLocal &&
+    project.id &&
+    project.id !== 'placeholder_book' &&
+    !project.id.startsWith('sample_')
+  ) {
+    try {
+      onProgress?.({
+        phase: 'preparing',
+        currentPage: 0,
+        totalEstimatedPages: 12,
+        message: 'درحال دریافت کامل صفحات کتاب از سرور...',
+      });
+      const bookRes = await fetch(resolveApiUrl(`/api/books/${project.id}`), {
+        headers: getAuthHeaders(false),
+      });
+      if (bookRes.ok) {
+        const bookData = await bookRes.json().catch(() => null);
+        const fetchedChunks = bookData?.book?.chunks || bookData?.chunks;
+        if (Array.isArray(fetchedChunks) && fetchedChunks.length > 0) {
+          effectiveChunks = fetchedChunks;
+        }
+      }
+    } catch {
+      // proceed with whatever local chunks exist
+    }
+  }
+
   const fontFamilyCss = resolveCanvasFontFamily(design.fontFamily);
   const rawChapters: GroupedChapter[] = groupChunksIntoChapters(
-    project.chunks || [],
+    effectiveChunks,
     design.excludedChunkIds,
     options?.pageRange
   );
@@ -666,7 +742,7 @@ export async function downloadProtectedPdf(
   }
 
   const trimPt = getTrimDimensionsPt(design.trimSize);
-  const scale = 2.1; // ~151 DPI -> crisp high-res text, balanced memory/file-size for 100-300p books
+  const scale = 2.0; // ~144 DPI -> crisp text & compact payload size for 100-400p books
   const canvasW = Math.round(trimPt.widthPt * scale);
   const canvasH = Math.round(trimPt.heightPt * scale);
 
@@ -681,22 +757,22 @@ export async function downloadProtectedPdf(
   const mmToPt = 72 / 25.4;
   const topMarginPt =
     (design.topMargin === 'compact'
-      ? 14
+      ? 13
       : design.topMargin === 'generous'
-      ? 24
+      ? 22
       : design.topMargin === 'extra_generous'
-      ? 30
-      : 18) * mmToPt;
-  const bottomMarginPt = 19 * mmToPt;
+      ? 28
+      : 16) * mmToPt;
+  const bottomMarginPt = 17 * mmToPt;
   const sideMarginPt =
-    (design.pageMargin === 'compact' ? 16 : design.pageMargin === 'generous' ? 27 : 21) * mmToPt;
+    (design.pageMargin === 'compact' ? 10 : design.pageMargin === 'generous' ? 18 : 13) * mmToPt;
 
   const topMarginPx = topMarginPt * scale;
   const bottomMarginPx = bottomMarginPt * scale;
   const sideMarginPx = sideMarginPt * scale;
   const contentWidth = canvasW - sideMarginPx * 2;
-  const contentTopY = topMarginPx + 10 * scale;
-  const contentBottomY = canvasH - bottomMarginPx - 10 * scale;
+  const contentTopY = topMarginPx + 8 * scale;
+  const contentBottomY = canvasH - bottomMarginPx - 8 * scale;
 
   const baseBodyPt = design.fontSize === 'small' ? 10.5 : design.fontSize === 'large' ? 13 : 11.5;
   const lineRatio = design.lineSpacing === 'compact' ? 1.65 : design.lineSpacing === 'relaxed' ? 2.2 : 1.9;
@@ -752,9 +828,9 @@ export async function downloadProtectedPdf(
   let sessionId: string | null = null;
   let serverAvailable = true;
   try {
-    const startRes = await fetch('/api/export/protected-pdf/start', {
+    const startRes = await fetch(resolveApiUrl('/api/export/protected-pdf/start'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders(true),
       body: JSON.stringify({
         fileName,
         title: bookTitle,
@@ -764,9 +840,11 @@ export async function downloadProtectedPdf(
         pageHeightPt: trimPt.heightPt,
       }),
     });
-    if (startRes.ok) {
+    const startCt = startRes.headers.get('content-type') || '';
+    if (startRes.ok && startCt.includes('application/json')) {
       const data = await startRes.json();
       sessionId = data.sessionId || null;
+      if (!sessionId) serverAvailable = false;
     } else {
       serverAvailable = false;
     }
@@ -774,43 +852,84 @@ export async function downloadProtectedPdf(
     serverAvailable = false;
   }
 
-  const BATCH_SIZE = 8;
+  // Keep each POST small (2 pages ~300KB) so Nginx default client_max_body_size (1MB) NEVER triggers 413
+  const BATCH_SIZE = 2;
   let pendingBatch: Array<{ dataUrl: string; widthPt: number; heightPt: number }> = [];
   const fallbackLocalPages: string[] = [];
   let uploadedCount = 0;
   let renderedPagesCount = 0;
-  const totalEst = Math.max(chapters.length * 2, project.chunks?.length || 12);
+  const totalEst = Math.max(chapters.length * 2, effectiveChunks.length || 12);
+
+  const postPagesToServer = async (
+    startIdx: number,
+    pagesToUpload: Array<{ dataUrl: string; widthPt: number; heightPt: number }>
+  ): Promise<boolean> => {
+    try {
+      const res = await fetch(resolveApiUrl('/api/export/protected-pdf/append'), {
+        method: 'POST',
+        headers: getAuthHeaders(true),
+        body: JSON.stringify({
+          sessionId,
+          startIndex: startIdx,
+          pages: pagesToUpload,
+        }),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
 
   const flushBatch = async (force = false) => {
     if (pendingBatch.length === 0) return;
     if (!force && pendingBatch.length < BATCH_SIZE) return;
 
+    const batchToSend = pendingBatch;
+    pendingBatch = [];
+
     if (serverAvailable && sessionId) {
-      const batchToSend = pendingBatch;
-      pendingBatch = [];
-      const res = await fetch('/api/export/protected-pdf/append', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId,
-          startIndex: uploadedCount,
-          pages: batchToSend,
-        }),
-      });
-      if (!res.ok) {
-        throw new Error('خطا در ارسال صفحات PDF قفل‌شده به سرور.');
+      let ok = await postPagesToServer(uploadedCount, batchToSend);
+      // If a 2-page batch failed (e.g. strict Nginx body limit or brief hiccup), retry 1 page at a time
+      if (!ok && batchToSend.length > 1) {
+        ok = true;
+        for (let i = 0; i < batchToSend.length; i++) {
+          const singleOk = await postPagesToServer(uploadedCount + i, [batchToSend[i]]);
+          if (!singleOk) {
+            ok = false;
+            break;
+          }
+        }
+      }
+
+      if (!ok) {
+        // Retry once more for single page before giving up on server
+        if (batchToSend.length === 1) {
+          await new Promise((r) => setTimeout(r, 400));
+          ok = await postPagesToServer(uploadedCount, batchToSend);
+        }
+      }
+
+      if (!ok) {
+        if (uploadedCount === 0) {
+          // Safe clean switch to client-side flattened assembly if server rejects uploads from page 1
+          serverAvailable = false;
+          sessionId = null;
+          batchToSend.forEach((p) => fallbackLocalPages.push(p.dataUrl));
+          uploadedCount += batchToSend.length;
+          return;
+        }
+        throw new Error('خطا در ارسال صفحات PDF قفل‌شده به سرور. لطفاً مجدداً تلاش کنید.');
       }
       uploadedCount += batchToSend.length;
     } else {
-      pendingBatch.forEach((p) => fallbackLocalPages.push(p.dataUrl));
-      uploadedCount += pendingBatch.length;
-      pendingBatch = [];
+      batchToSend.forEach((p) => fallbackLocalPages.push(p.dataUrl));
+      uploadedCount += batchToSend.length;
     }
   };
 
   const pushCurrentCanvasPage = async () => {
     renderedPagesCount++;
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
     pendingBatch.push({
       dataUrl,
       widthPt: trimPt.widthPt,
@@ -826,7 +945,7 @@ export async function downloadProtectedPdf(
 
     await flushBatch(false);
     // Yield to browser UI thread every few pages so modal progress stays smooth
-    if (renderedPagesCount % 3 === 0) {
+    if (renderedPagesCount % 2 === 0) {
       await new Promise((r) => setTimeout(r, 0));
     }
   };
@@ -1334,19 +1453,86 @@ export async function downloadProtectedPdf(
       message: 'درحال رمزنگاری ۱۲۸-بیتی و قفل‌گذاری فایل PDF علیه هرگونه ویرایش...',
     });
 
-    const finRes = await fetch('/api/export/protected-pdf/finalize', {
+    const finRes = await fetch(resolveApiUrl('/api/export/protected-pdf/finalize'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, totalPages: renderedPagesCount }),
+      headers: getAuthHeaders(true),
+      body: JSON.stringify({ sessionId, totalPages: renderedPagesCount, async: true }),
     });
 
-    if (!finRes.ok) {
-      const errBody = await finRes.json().catch(() => ({}));
-      throw new Error(errBody?.error || 'خطا در رمزنگاری و نهایی‌سازی PDF قفل‌شده.');
-    }
+    const finCt = finRes.headers.get('content-type') || '';
+    if (finRes.ok && finCt.includes('application/pdf')) {
+      // Legacy synchronous binary response
+      const pdfBlob = await finRes.blob();
+      triggerBlobDownload(pdfBlob, fileName);
+    } else if (finRes.ok && finCt.includes('application/json')) {
+      // Async job polling (zero Nginx 60s timeout even for 300+ page encrypted books!)
+      const pollStart = Date.now();
+      let consecutiveErrors = 0;
+      let downloaded = false;
 
-    const pdfBlob = await finRes.blob();
-    triggerBlobDownload(pdfBlob, fileName);
+      while (Date.now() - pollStart < 360_000) {
+        await new Promise((r) => setTimeout(r, 1100));
+        let stRes: Response;
+        try {
+          stRes = await fetch(resolveApiUrl(`/api/export/protected-pdf/status/${sessionId}`), {
+            headers: getAuthHeaders(false),
+          });
+        } catch {
+          consecutiveErrors++;
+          if (consecutiveErrors >= 5) {
+            throw new Error('ارتباط با سرور هنگام رمزنگاری PDF قطع شد. لطفاً مجدداً امتحان کنید.');
+          }
+          continue;
+        }
+
+        const stCt = stRes.headers.get('content-type') || '';
+        if (!stRes.ok || !stCt.includes('application/json')) {
+          consecutiveErrors++;
+          if (stRes.status === 404 || consecutiveErrors >= 5) {
+            throw new Error('وضعیت رمزنگاری PDF در سرور یافت نشد. لطفاً مجدداً امتحان کنید.');
+          }
+          continue;
+        }
+        consecutiveErrors = 0;
+
+        const stData = await stRes.json();
+        if (stData.message) {
+          onProgress?.({
+            phase: 'encrypting',
+            currentPage: renderedPagesCount,
+            totalEstimatedPages: renderedPagesCount,
+            message: `${stData.message}${typeof stData.progressPercent === 'number' ? ` (${toPersianDigits(stData.progressPercent)}٪)` : ''}`,
+          });
+        }
+
+        if (stData.status === 'completed') {
+          const dlRes = await fetch(resolveApiUrl(`/api/export/protected-pdf/download/${sessionId}`), {
+            headers: getAuthHeaders(false),
+          });
+          const dlCt = dlRes.headers.get('content-type') || '';
+          if (dlRes.ok && !dlCt.includes('text/html') && !dlCt.includes('application/json')) {
+            const pdfBlob = await dlRes.blob();
+            if (pdfBlob && pdfBlob.size > 100) {
+              triggerBlobDownload(pdfBlob, fileName);
+              downloaded = true;
+              break;
+            }
+          }
+          throw new Error('خطا در دانلود فایل PDF رمزنگاری‌شده از سرور.');
+        }
+
+        if (stData.status === 'failed') {
+          throw new Error(stData.error || stData.message || 'خطا در رمزنگاری و نهایی‌سازی PDF قفل‌شده.');
+        }
+      }
+
+      if (!downloaded) {
+        throw new Error('زمان رمزنگاری فایل PDF بیش از حد طولانی شد. لطفاً کتاب را در دو بازه صفحه‌ای ذخیره کنید.');
+      }
+    } else {
+      const errBody = finCt.includes('application/json') ? await finRes.json().catch(() => ({})) : {};
+      throw new Error(errBody?.error || `خطا در رمزنگاری و نهایی‌سازی PDF قفل‌شده (${finRes.status}).`);
+    }
   } else {
     // Pure client flattened fallback if server route unavailable
     const pdfDoc = await PDFDocument.create();

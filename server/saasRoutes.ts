@@ -18,6 +18,8 @@ import {
   handleStartProtectedPdf,
   handleAppendProtectedPdfPages,
   handleFinalizeProtectedPdf,
+  handleGetProtectedPdfStatus,
+  handleDownloadProtectedPdf,
 } from './protectedPdf.ts';
 import {
   getMimeTypeForAsset,
@@ -1722,6 +1724,8 @@ ${urls.map((u) => `  <url>
   app.post('/api/export/protected-pdf/start', handleStartProtectedPdf);
   app.post('/api/export/protected-pdf/append', handleAppendProtectedPdfPages);
   app.post('/api/export/protected-pdf/finalize', handleFinalizeProtectedPdf);
+  app.get('/api/export/protected-pdf/status/:sessionId', handleGetProtectedPdfStatus);
+  app.get('/api/export/protected-pdf/download/:sessionId', handleDownloadProtectedPdf);
   app.get('/api/books/:id/export/docx', (req, res) => {
     req.body = {
       ...(req.body || {}),

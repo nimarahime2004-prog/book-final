@@ -92,30 +92,59 @@
   line-height: 1.4;
 }
 
+.book-render-content {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  box-sizing: border-box !important;
+}
+
+.book-render-section {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  box-sizing: border-box !important;
+}
+
 .book-render-content p {
-  line-height: 2.2;
+  display: block;
+  line-height: 2.1;
   font-size: 12.5pt;
-  text-align: right; /* Clean Persian typography default */
-  margin-bottom: 24px; /* Distinct spacing between paragraphs for high readability */
+  text-align: justify;
+  text-align-last: right;
+  text-justify: inter-word;
+  margin-top: 0;
+  margin-bottom: 18px;
   color: var(--theme-text-color, #1e293b);
   letter-spacing: normal;
   word-spacing: normal;
   overflow-wrap: break-word;
   word-break: normal;
+  width: 100%;
   max-width: 100%;
   box-sizing: border-box;
 }
 
 /* Text alignment controls for Persian book publishing */
 .book-render-content.book-align-right p,
-.book-align-right p {
+.book-align-right p,
+.book-render-content.book-align-right li,
+.book-align-right li,
+.book-render-content.book-align-right blockquote,
+.book-align-right blockquote {
   text-align: right !important;
   text-align-last: right !important;
   text-justify: none !important;
 }
 
 .book-render-content.book-align-both p,
-.book-align-both p {
+.book-align-both p,
+.book-render-content.book-align-both li,
+.book-align-both li,
+.book-render-content.book-align-both blockquote,
+.book-align-both blockquote {
   text-align: justify !important;
   text-align-last: right !important;
   text-justify: inter-word !important;
@@ -146,29 +175,29 @@
   text-align: right !important;
 }
 
-/* Prevent accidental horizontal margins or indents from pushing text outside page bounds */
+/* Prevent accidental horizontal margins or indents from pushing text away from book edges */
 .book-render-content p,
-.book-render-content div,
+.book-render-content div:not(.book-callout):not(.book-footnote):not(.book-fleuron-divider),
 .book-render-content section {
-  margin-left: 0;
-  margin-right: 0;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
 }
 
 /* Configurable paragraph spacing presets */
 .p-spacing-compact p {
-  margin-bottom: 16px !important;
+  margin-bottom: 12px !important;
 }
 
 .p-spacing-normal p {
-  margin-bottom: 24px !important;
+  margin-bottom: 18px !important;
 }
 
 .p-spacing-relaxed p {
-  margin-bottom: 32px !important;
+  margin-bottom: 26px !important;
 }
 
 .p-spacing-generous p {
-  margin-bottom: 42px !important;
+  margin-bottom: 34px !important;
 }
 
 .book-render-content blockquote {

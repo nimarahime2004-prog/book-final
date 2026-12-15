@@ -251,6 +251,71 @@ export function sanitizeTranslatedHtml(html: string, sharedSeenImgSrcs?: Set<str
     // Format footnotes and references into distinct publication styling
     sanitized = formatFootnotesAndReferences(sanitized);
 
+    // Strip conflicting inline text-align on <p> tags so book alignment (justify / right) always applies cleanly
+    sanitized = sanitized.replace(/<p\b([^>]*)>/gi, (_m, attrs: string) => {
+      if (!attrs) return '<p>';
+      const cleanedAttrs = attrs.replace(/text-align\s*:\s*(?:right|left|start|end|justify)\s*;?/gi, '');
+      return `<p${cleanedAttrs}>`;
+    });
+
+    // If chunk has NO block tags at all (raw plain text / markdown lines), wrap into clean <p> paragraphs
+    if (!/<(?:p|h[1-6]|div|blockquote|ul|ol|li|figure|section|article|table|hr)\b/i.test(sanitized)) {
+      const rawBlocks = sanitized
+        .split(/\r?\n\s*\r?\n|\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (rawBlocks.length > 0) {
+        sanitized = rawBlocks.map((b) => `<p>${b}</p>`).join('\n');
+      }
+    } else {
+      // Split <p> blocks containing <br> or blank lines into distinct <p> elements
+      // (prevents glued lines AND fixes CSS justify which never justifies lines before <br>)
+      sanitized = sanitized.replace(/<p\b([^>]*)>([\s\S]*?)<\/p>/gi, (full, attrs: string, inner: string) => {
+        if (!inner || !inner.trim()) return '';
+        if (/<(?:img|figure|table|div|blockquote)\b/i.test(inner)) return full;
+
+        let pieces: string[];
+        if (/<br\s*\/?>|\r?\n\s*\r?\n/i.test(inner)) {
+          pieces = inner
+            .split(/<br\s*\/?>\s*<br\s*\/?>|<br\s*\/?>|\r?\n\s*\r?\n/gi)
+            .map((s) => s.trim())
+            .filter(Boolean);
+        } else {
+          pieces = [inner.trim()];
+        }
+
+        // Break abnormally long run-on wall-of-text paragraphs (> 650 plain chars, no complex inline tags)
+        // cleanly at natural sentence boundaries so printed pages have proper Persian paragraph rhythm
+        const finalPieces: string[] = [];
+        for (const piece of pieces) {
+          const plainLen = piece.replace(/<[^>]+>/g, '').trim().length;
+          const hasInlineTags = /<[a-z][^>]*>/i.test(piece);
+          if (plainLen > 650 && !hasInlineTags) {
+            const sentences = piece.match(/[^.!?؟]+[.!?؟]+(?:\s+|$)|[^.!?؟]+$/g) || [piece];
+            let acc = '';
+            for (const sent of sentences) {
+              const s = sent.trim();
+              if (!s) continue;
+              if (acc && acc.length + s.length > 420 && acc.length >= 220) {
+                finalPieces.push(acc.trim());
+                acc = s;
+              } else {
+                acc = acc ? `${acc} ${s}` : s;
+              }
+            }
+            if (acc.trim()) finalPieces.push(acc.trim());
+          } else {
+            finalPieces.push(piece);
+          }
+        }
+
+        if (finalPieces.length <= 1) {
+          return `<p${attrs}>${finalPieces[0] || inner.trim()}</p>`;
+        }
+        return finalPieces.map((p) => `<p${attrs}>${p}</p>`).join('\n');
+      });
+    }
+
     return sanitized;
   } catch (e) {
     return html;
@@ -1541,9 +1606,8 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
   const validChunks = (project.chunks || [])
     .filter(c => c && c.translatedHtml && c.translatedHtml.trim().length > 0 && !c.isExcludedFromBook);
 
-  const serverHasTranslated = (project as any).completedChunks > 0 || Boolean(project.hasAdminCopy);
-
-  if (validChunks.length === 0 && !(hasServerBookId && serverHasTranslated)) {
+  // Only fail early for local/sample books; for server-saved books always let the server read chunks from DB
+  if (validChunks.length === 0 && !hasServerBookId) {
     throw new Error('هیچ بخش ترجمه‌شده‌ای برای خروجی Word وجود ندارد.');
   }
 
@@ -1625,17 +1689,43 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
         const jobId = startData?.jobId as string;
 
         if (jobId) {
-          // Poll job status until completed or failed (up to 6 minutes for huge 1000-page illustrated books)
+          // Poll job status until completed or failed (up to 6 minutes for huge books)
           const pollStartedAt = Date.now();
+          let consecutivePollErrors = 0;
+          let fallbackToDirect = false;
+
           while (Date.now() - pollStartedAt < 360_000) {
-            await new Promise((r) => setTimeout(r, 1200));
-            const statusRes = await fetch(resolveApiUrl(`/api/export/docx/status/${jobId}`), {
-              headers: token ? { Authorization: `Bearer ${token}`, Accept: 'application/json' } : { Accept: 'application/json' },
-            });
-            const statusCt = statusRes.headers.get('content-type') || '';
-            if (!statusRes.ok || !statusCt.includes('application/json')) {
+            await new Promise((r) => setTimeout(r, 1100));
+            let statusRes: Response;
+            try {
+              statusRes = await fetch(resolveApiUrl(`/api/export/docx/status/${jobId}`), {
+                headers: token ? { Authorization: `Bearer ${token}`, Accept: 'application/json' } : { Accept: 'application/json' },
+              });
+            } catch {
+              consecutivePollErrors++;
+              if (consecutivePollErrors >= 4) {
+                fallbackToDirect = true;
+                break;
+              }
               continue;
             }
+
+            const statusCt = statusRes.headers.get('content-type') || '';
+            if (statusRes.status === 404 || statusRes.status === 401 || statusRes.status === 403) {
+              // Job not found on server (e.g. old route or restart) -> break immediately to direct fallback!
+              fallbackToDirect = true;
+              break;
+            }
+            if (!statusRes.ok || !statusCt.includes('application/json')) {
+              consecutivePollErrors++;
+              if (consecutivePollErrors >= 4) {
+                fallbackToDirect = true;
+                break;
+              }
+              continue;
+            }
+            consecutivePollErrors = 0;
+
             const statusData = await statusRes.json();
             if (typeof statusData.progressPercent === 'number') {
               options?.onProgress?.(statusData.progressPercent, statusData.message || 'در حال تولید فایل Word...');
@@ -1654,20 +1744,25 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
                   return true;
                 }
               }
-              throw new Error('خطا در دریافت فایل آماده شده Word از سرور.');
+              fallbackToDirect = true;
+              break;
             }
             if (statusData.status === 'failed') {
               throw new Error(statusData.error || statusData.message || 'خطا در تولید فایل Word در سرور.');
             }
           }
-          throw new Error('زمان تولید فایل Word بسیار طولانی شد. لطفاً کتاب را در دو بازه صفحه‌ای ذخیره کنید.');
+
+          if (!fallbackToDirect) {
+            throw new Error('زمان تولید فایل Word بسیار طولانی شد. لطفاً کتاب را در دو بازه صفحه‌ای ذخیره کنید.');
+          }
         }
       } else if (startRes.status === 403 || startRes.status === 401) {
         const errJson = startContentType.includes('application/json') ? await startRes.json().catch(() => ({})) : {};
         throw new Error(errJson.error || 'دسترسی به خروجی این کتاب مجاز نیست.');
       }
 
-      // Direct fallback if async job endpoint was unavailable (e.g., 404 on legacy server)
+      // Direct fallback if async job endpoint was unavailable or interrupted
+      options?.onProgress?.(35, 'در حال تولید مستقیم فایل Word از سرور...');
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 180000);
       const res = await fetch(resolveApiUrl('/api/export/docx'), {
@@ -1682,6 +1777,7 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
       if (res.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
         const blob = await res.blob();
         if (blob && blob.size > 100) {
+          options?.onProgress?.(100, 'فایل Word با موفقیت دانلود شد.');
           triggerBlobDownload(blob);
           return true;
         }

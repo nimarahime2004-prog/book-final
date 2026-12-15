@@ -426,6 +426,7 @@ export default function App() {
   // Dedicated Clean PDF Printing Handler with Cooperative High-Capacity Preparation
   const [isPrinting, setIsPrinting] = useState(false);
   const [isPreparingPrint, setIsPreparingPrint] = useState(false);
+  const [docxExportNotice, setDocxExportNotice] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(null);
   const [printStatusMessage, setPrintStatusMessage] = useState('');
   const [printTargetBook, setPrintTargetBook] = useState<BookProject | null>(null);
   const [preparedPrintChapters, setPreparedPrintChapters] = useState<GroupedChapter[] | null>(null);
@@ -1222,15 +1223,31 @@ export default function App() {
 
   // Exports (lightweight bookId server DOCX generation prevents multi-MB chunk fetches & crashes)
   const handleExportDocx = async (targetBook: BookProject) => {
-    const isServerBook = Boolean(
-      targetBook.id && targetBook.id !== 'placeholder_book' && !targetBook.id.startsWith('sample_')
-    );
-    const fullBook = isServerBook
-      ? targetBook
-      : (await ensureBookChunksLoaded(targetBook, true)) || targetBook;
-    handleSelectBook(fullBook);
-    const { downloadDocx } = await import('./utils/exporter.ts');
-    await downloadDocx(fullBook);
+    setDocxExportNotice({ type: 'info', text: 'در حال آماده‌سازی و تولید فایل Word (.docx)...' });
+    try {
+      const isServerBook = Boolean(
+        targetBook.id && targetBook.id !== 'placeholder_book' && !targetBook.id.startsWith('sample_')
+      );
+      const fullBook = isServerBook
+        ? targetBook
+        : (await ensureBookChunksLoaded(targetBook, true)) || targetBook;
+      handleSelectBook(fullBook);
+      const { downloadDocx } = await import('./utils/exporter.ts');
+      await downloadDocx(fullBook, {
+        onProgress: (pct, msg) => {
+          setDocxExportNotice({ type: 'info', text: `${msg} (${pct}%)` });
+        },
+      });
+      setDocxExportNotice({ type: 'success', text: 'فایل Word (.docx) با موفقیت ساخته و دانلود شد.' });
+      setTimeout(() => setDocxExportNotice(null), 4500);
+    } catch (err: any) {
+      console.error('Direct Word export failed:', err);
+      setDocxExportNotice({
+        type: 'error',
+        text: err?.message || 'خطا در تولید فایل Word. لطفاً مجدداً تلاش کنید.',
+      });
+      setTimeout(() => setDocxExportNotice(null), 7000);
+    }
   };
 
   const handleExportPdf = async (targetBook: BookProject) => {
@@ -1697,6 +1714,33 @@ export default function App() {
               className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold border border-slate-700 transition"
             >
               انصراف
+            </button>
+          </div>
+        </div>
+      )}
+
+      {docxExportNotice && (
+        <div className="fixed bottom-5 left-5 z-[110] no-print max-w-md" dir="rtl">
+          <div
+            className={`flex items-center gap-3 px-4 py-3 rounded-2xl shadow-2xl border text-xs sm:text-sm font-medium backdrop-blur-md ${
+              docxExportNotice.type === 'error'
+                ? 'bg-red-950/95 border-red-500/50 text-red-100'
+                : docxExportNotice.type === 'success'
+                ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-100'
+                : 'bg-slate-900/95 border-amber-500/40 text-slate-100'
+            }`}
+          >
+            {docxExportNotice.type === 'info' && (
+              <div className="w-4 h-4 rounded-full border-2 border-amber-400/30 border-t-amber-400 animate-spin shrink-0" />
+            )}
+            <span className="leading-relaxed">{docxExportNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setDocxExportNotice(null)}
+              className="mr-auto text-slate-400 hover:text-white px-1.5 text-base leading-none"
+              aria-label="بستن"
+            >
+              ×
             </button>
           </div>
         </div>
