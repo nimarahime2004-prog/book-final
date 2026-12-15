@@ -54,7 +54,7 @@ interface ExportDesignModalProps {
   onClose: () => void;
   project: BookProject;
   onUpdateDesign: (config: BookDesignConfig) => void;
-  onPrintPdf: (pageRange?: { start?: number; end?: number }) => void;
+  onPrintPdf: (pageRange?: { start?: number; end?: number }, designConfig?: BookDesignConfig) => void;
   onUpdateProject?: (updated: BookProject) => void;
   onDeleteChunk?: (chunkId: string) => void;
 }
@@ -465,12 +465,12 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
   };
 
   const handlePrint = () => {
-    handleApplyConfig();
+    const cfg = handleApplyConfig();
     const activeRange = getActivePageRange();
     onClose();
     setTimeout(() => {
-      onPrintPdf(activeRange);
-    }, 120);
+      onPrintPdf(activeRange, cfg);
+    }, 100);
   };
 
   const handleDownloadProtectedPdf = async () => {
@@ -513,7 +513,12 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
       const cfg = handleApplyConfig();
       const updatedProject = { ...project, designConfig: cfg };
       const activeRange = getActivePageRange();
-      success = await downloadDocx(updatedProject, { pageRange: activeRange });
+      success = await downloadDocx(updatedProject, {
+        pageRange: activeRange,
+        onProgress: (pct, msg) => {
+          setSavedBanner(`${msg} (${pct}%)`);
+        },
+      });
       if (success) {
         setBannerStatus('success');
         setSavedBanner(`✓ فایل رسمی Word (.docx) با قلم ${fontFamily} و ساختار کامل کتاب دانلود شد.`);

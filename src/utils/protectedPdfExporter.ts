@@ -496,18 +496,20 @@ function drawPageDecorations(
     ctx.restore();
   }
 
-  // 4. Watermark (baked onto page cleanly, never obscured)
+  // 4. Watermark (baked onto page cleanly, always crisp and readable)
   if (watermarkText.trim()) {
+    const cleanWm = watermarkText.trim();
+    const wmFontPt = cleanWm.length > 26 ? 20 : cleanWm.length > 16 ? 26 : 32;
     ctx.save();
     ctx.translate(w / 2, h / 2);
     ctx.rotate(-Math.PI / 4);
-    ctx.globalAlpha = 0.13;
+    ctx.globalAlpha = 0.17;
     ctx.fillStyle = heading1Color || accentColor;
-    ctx.font = `700 ${Math.round(30 * scale)}px ${fontFamily}`;
+    ctx.font = `700 ${Math.round(wmFontPt * scale)}px ${fontFamily}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.direction = isLatinOnlyText(watermarkText) ? 'ltr' : 'rtl';
-    ctx.fillText(watermarkText.trim(), 0, 0);
+    ctx.direction = isLatinOnlyText(cleanWm) ? 'ltr' : 'rtl';
+    ctx.fillText(cleanWm, 0, 0);
     ctx.restore();
   }
 

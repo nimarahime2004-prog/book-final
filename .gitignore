@@ -10,7 +10,10 @@ coverage/
 .temp*
 *.zip
 .tasks/
+data/
 data/books/
+data/assets/
+data/database.json
 data/database.backup.json
 data/persistent_keys.json
 data/persistent_users.json

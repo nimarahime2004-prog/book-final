@@ -53,29 +53,50 @@ export function AdminBookEditorModal({
   const [previewMode, setPreviewMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Load admin copy or clone on open
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [adminDesignConfig, setAdminDesignConfig] = useState<any>(null);
+
+  // Load admin copy or clone on open (stable book?.id dependency prevents wiping edits on parent re-renders)
   useEffect(() => {
     if (!isOpen || !book?.id) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000);
+
     setLoading(true);
+    setLoadError(null);
     setSaveSuccess(false);
 
     fetch(`/api/admin/books/${book.id}/admin-copy`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      signal: controller.signal,
     })
-      .then((res) => res.json())
+      .then(async (res) => {
+        clearTimeout(timeoutId);
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          const errPayload = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+          throw new Error(errPayload.error || `خطای سرور در بارگذاری کتاب (کد ${res.status})`);
+        }
+        return res.json();
+      })
       .then((data) => {
+        if (cancelled) return;
         if (data.adminCopy) {
           setTitle(data.adminCopy.title || book.title || '');
           setOriginalTitle(data.adminCopy.originalTitle || book.originalTitle || '');
           setAuthor(data.adminCopy.author || book.author || '');
           setTranslator(data.adminCopy.translator || book.translator || '');
-          setChunks(data.adminCopy.chunks || []);
+          setAdminDesignConfig(data.adminCopy.designConfig || book.designConfig || null);
+          setChunks(Array.isArray(data.adminCopy.chunks) ? data.adminCopy.chunks : []);
           setHasExistingCopy(Boolean(data.exists));
         } else {
           setTitle(book.title || '');
           setOriginalTitle(book.originalTitle || '');
           setAuthor(book.author || '');
           setTranslator(book.translator || '');
+          setAdminDesignConfig(book.designConfig || null);
           setChunks(
             (book.chunks || []).map((c: any) => ({
               id: c.id,
@@ -91,11 +112,26 @@ export function AdminBookEditorModal({
         }
         setSelectedChunkIndex(0);
       })
-      .catch((err) => {
+      .catch((err: any) => {
+        if (cancelled) return;
         console.error('Error fetching admin book copy:', err);
+        setLoadError(
+          err?.name === 'AbortError'
+            ? 'زمان بارگذاری کتاب به پایان رسید. لطفاً دکمه تلاش مجدد را بزنید.'
+            : err?.message || 'خطا در دریافت محتوای کتاب از سرور.'
+        );
       })
-      .finally(() => setLoading(false));
-  }, [isOpen, book, token]);
+      .finally(() => {
+        clearTimeout(timeoutId);
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [isOpen, book?.id, token, reloadNonce]);
 
   if (!isOpen) return null;
 
@@ -311,6 +347,17 @@ export function AdminBookEditorModal({
       )
       .join('\n');
 
+    const activeDesign = adminDesignConfig || book?.designConfig || {};
+    const watermarkText = (activeDesign?.watermarkText || '').trim();
+    const pageBg = activeDesign?.customColors?.pageBgColor || '#ffffff';
+    const escXml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const watermarkSvgUri = watermarkText
+      ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1120" viewBox="0 0 800 1120"><text x="400" y="560" text-anchor="middle" dominant-baseline="middle" transform="rotate(-42 400 560)" font-family="Vazirmatn, Tahoma, sans-serif" font-size="48" font-weight="700" fill="rgba(71,85,105,0.16)">${escXml(watermarkText)}</text></svg>`
+        )}`
+      : '';
+
     const doc = iframe.contentDocument || iframe.contentWindow?.document;
     if (!doc) return;
 
@@ -323,7 +370,8 @@ export function AdminBookEditorModal({
         <title>${title}</title>
         <style>
           @page { size: A4; margin: 2cm; }
-          * { box-sizing: border-box; }
+          * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+          html, body { background-color: ${pageBg}; }
           body {
             font-family: 'Vazirmatn', Tahoma, sans-serif;
             direction: rtl;
@@ -334,22 +382,33 @@ export function AdminBookEditorModal({
             margin: 0;
             padding: 20px;
           }
+          .admin-watermark-img {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            pointer-events: none;
+            z-index: 9999;
+          }
           .title-cover {
             text-align: center;
             padding: 80px 20px;
             page-break-after: always;
             break-after: page;
+            position: relative;
+            z-index: 2;
           }
           h1 { font-size: 26pt; color: #0f172a; margin-bottom: 12px; }
           .meta { font-size: 13pt; color: #64748b; margin-top: 8px; }
           .badge { display: inline-block; padding: 4px 12px; background: #e0e7ff; color: #4338ca; border-radius: 9999px; font-size: 10pt; font-weight: bold; margin-top: 20px; }
-          .chapter-page { margin-top: 24px; padding-top: 12px; }
+          .chapter-page { margin-top: 24px; padding-top: 12px; position: relative; z-index: 2; }
           .chapter-header { border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; margin-bottom: 18px; break-after: avoid; }
           .chap-num { font-size: 11pt; color: #b45309; font-weight: bold; }
-          .chap-title { font-size: 18pt; color: #1e3a8a; margin: 4px 0 0 0; }
-          .chapter-body { text-align: right; }
-          .chapter-body p { margin-bottom: 16px; }
-          .chapter-body h1, .chapter-body h2, .chapter-body h3 { text-align: right; break-after: avoid; }
+          .chap-title { font-size: 18pt; color: #1e3a8a; margin: 4px 0 0 0; text-align: right; }
+          .chapter-body { text-align: justify; text-align-last: right; }
+          .chapter-body p { margin-bottom: 16px; text-align: justify; text-align-last: right; }
+          .chapter-body h1, .chapter-body h2, .chapter-body h3, .chapter-body h4 { text-align: right; text-align-last: right; break-after: avoid; }
           img { max-width: 85%; max-height: 360px; object-fit: contain; height: auto; display: block; margin: 16px auto; border-radius: 8px; break-inside: avoid; }
           @media print {
             body { padding: 0; }
@@ -358,9 +417,10 @@ export function AdminBookEditorModal({
         </style>
       </head>
       <body>
+        ${watermarkSvgUri ? `<img class="admin-watermark-img" src="${watermarkSvgUri}" alt="" />` : ''}
         <div class="title-cover">
           <h1>${title}</h1>
-          ${originalTitle ? `<div class="meta" dir="ltr">${originalTitle}</div>` : ''}
+          ${originalTitle ? `<div class="meta" dir="ltr" style="unicode-bidi: isolate;">${originalTitle}</div>` : ''}
           ${author ? `<div class="meta">نویسنده: ${author}</div>` : ''}
           ${translator ? `<div class="meta">مترجم و ویراستار: ${translator}</div>` : ''}
         </div>
@@ -504,6 +564,18 @@ export function AdminBookEditorModal({
               <RefreshCw className="w-5 h-5 animate-spin text-purple-400" />
               <span>در حال فراخوانی اطلاعات کتاب...</span>
             </div>
+          </div>
+        ) : loadError ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-4 p-6 text-center">
+            <div className="text-red-400 text-sm font-semibold">{loadError}</div>
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold flex items-center gap-2 transition"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>تلاش مجدد برای باز کردن کتاب</span>
+            </button>
           </div>
         ) : (
           <div className="flex-1 flex flex-col md:flex-row overflow-hidden">

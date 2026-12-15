@@ -463,7 +463,10 @@ export function AdminPanel({ currentUser, onBackToUserPanel, onLogout, onCostPer
   // Backup & Restore State
   const [isDownloadingBackup, setIsDownloadingBackup] = useState(false);
   const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [restoreProgressText, setRestoreProgressText] = useState('');
   const [backupFileInputKey, setBackupFileInputKey] = useState(Date.now());
+  const [storageStats, setStorageStats] = useState<any>(null);
+  const [isOptimizingDb, setIsOptimizingDb] = useState(false);
 
   // Cache clearing & Batch model switch states
   const [isClearingCache, setIsClearingCache] = useState(false);
@@ -1766,53 +1769,93 @@ export function AdminPanel({ currentUser, onBackToUserPanel, onLogout, onCostPer
   };
 
   // Direct Browser Download of Backup JSON (Safe against HTML errors)
-  const handleDownloadBackup = async () => {
+  const fetchStorageStats = async () => {
+    try {
+      const currentToken = localStorage.getItem('auth_token') || currentUser?.token || token || '';
+      const res = await fetch(resolveApiUrl('/api/admin/storage/stats'), {
+        headers: { Authorization: `Bearer ${currentToken}`, Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.storage) setStorageStats(data.storage);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (activeTab === 'security') {
+      fetchStorageStats();
+    }
+  }, [activeTab]);
+
+  const handleOptimizeDatabase = async () => {
+    setIsOptimizingDb(true);
+    try {
+      const currentToken = localStorage.getItem('auth_token') || currentUser?.token || token || '';
+      const res = await fetch(resolveApiUrl('/api/admin/database/optimize'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${currentToken}`, Accept: 'application/json' },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'خطا در بهینه‌سازی پایگاه داده');
+      if (data.storage) setStorageStats(data.storage);
+      setSettingsToast({
+        type: 'success',
+        message: data.message || 'بهینه‌سازی پایگاه داده با موفقیت انجام شد.',
+      });
+    } catch (e: any) {
+      setSettingsToast({
+        type: 'error',
+        message: e?.message || 'خطا در بهینه‌سازی پایگاه داده',
+      });
+    } finally {
+      setIsOptimizingDb(false);
+    }
+  };
+
+  const handleDownloadBackup = async (mode: 'full' | 'light' = 'full') => {
     setIsDownloadingBackup(true);
     try {
       const currentToken = localStorage.getItem('auth_token') || currentUser?.token || token || '';
-      const targetUrl = resolveApiUrl(`/api/admin/backup?token=${encodeURIComponent(currentToken)}`);
-
-      const res = await fetch(targetUrl, {
+      const ticketRes = await fetch(resolveApiUrl('/api/admin/backup/ticket'), {
+        method: 'POST',
         headers: {
+          'Content-Type': 'application/json',
           Authorization: `Bearer ${currentToken}`,
           Accept: 'application/json',
         },
+        body: JSON.stringify({
+          format: 'archive',
+          includeAssets: mode === 'full',
+          gzip: true,
+        }),
       });
 
-      const contentType = res.headers.get('content-type') || '';
-
-      if (!res.ok) {
-        if (contentType.includes('application/json')) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.error || `خطای سرور: ${res.status}`);
-        } else {
-          throw new Error(`خطای دریافت پشتیبان (کد ${res.status}): سرور صفحه وب بازگرداند. دسترسی مدیریت یا اتصال سرور را بررسی نمایید.`);
-        }
+      const contentType = ticketRes.headers.get('content-type') || '';
+      if (!ticketRes.ok || !contentType.includes('application/json')) {
+        const err = contentType.includes('application/json') ? await ticketRes.json().catch(() => ({})) : {};
+        throw new Error(err.error || `خطای سرور در آماده‌سازی لینک پشتیبان (کد ${ticketRes.status})`);
       }
 
-      if (!contentType.includes('application/json')) {
-        throw new Error('سرور به جای فایل دیتابیس JSON، صفحه وب HTML بازگرداند. لطفاً ورود مجدد به پنل مدیریت را بررسی فرمایید.');
+      const data = await ticketRes.json();
+      if (!data.downloadUrl) {
+        throw new Error('لینک دانلود پشتیبان از سرور دریافت نشد.');
       }
 
-      const rawText = await res.text();
-      if (!rawText.trim().startsWith('{')) {
-        throw new Error('پاسخ سرور قالب معتبر JSON پایگاه داده ندارد.');
-      }
-
-      const blob = new Blob([rawText], { type: 'application/json;charset=utf-8' });
-      const url = window.URL.createObjectURL(blob);
+      // Trigger native streaming browser download (handles 500MB+ backups with zero browser RAM explosion)
       const a = document.createElement('a');
-      a.href = url;
-      const nowStr = new Date().toISOString().slice(0, 10);
-      a.download = `book_translator_backup_${nowStr}.json`;
+      a.href = resolveApiUrl(data.downloadUrl);
+      a.download = '';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      window.URL.revokeObjectURL(url);
 
       setSettingsToast({
         type: 'success',
-        message: 'فایل کامل پشتیبان پایگاه داده با موفقیت در مرورگر شما دانلود شد.',
+        message:
+          mode === 'full'
+            ? 'دانلود مستقیم فایل فشرده کامل پشتیبان (.tar.gz شامل متن و تصاویر) آغاز شد.'
+            : 'دانلود مستقیم فایل پشتیبان سبک (.tar.gz بدون تصاویر) آغاز شد.',
       });
     } catch (e: any) {
       setSettingsToast({
@@ -1824,88 +1867,137 @@ export function AdminPanel({ currentUser, onBackToUserPanel, onLogout, onCostPer
     }
   };
 
-  // Import and Restore Backup File (Protected against HTML files and 413 limits)
-  const handleFileUploadForRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const arrayBufferToBase64 = (buffer: ArrayBuffer): string => {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const block = 0x8000;
+    for (let i = 0; i < bytes.length; i += block) {
+      binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + block)));
+    }
+    return btoa(binary);
+  };
+
+  // Chunked Streaming Import & Restore Backup File (Supports .tar.gz, .json.gz, and .json of ANY size without 413!)
+  const handleFileUploadForRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      try {
-        const rawContent = (event.target?.result as string) || '';
+    const lowerName = file.name.toLowerCase();
+    const isAllowedExt =
+      lowerName.endsWith('.tar.gz') ||
+      lowerName.endsWith('.tgz') ||
+      lowerName.endsWith('.json.gz') ||
+      lowerName.endsWith('.gz') ||
+      lowerName.endsWith('.json');
 
-        // Check if the uploaded file is an HTML page (e.g. from an earlier error)
-        if (rawContent.trim().startsWith('<') || rawContent.includes('<!DOCTYPE') || rawContent.includes('<html')) {
-          alert('فایل انتخاب‌شده یک صفحه وب HTML است و حاوی اطلاعات JSON دیتابیس نیست! احتمالاً قبلاً در زمان دانلود، سرور صفحه خطا بازگردانده بوده است. لطفاً فایل معتبر دیتابیس JSON را انتخاب فرمایید.');
-          return;
+    if (!isAllowedExt) {
+      alert('لطفاً یک فایل معتبر پشتیبان (.tar.gz، .json.gz یا .json) انتخاب فرمایید.');
+      setBackupFileInputKey(Date.now());
+      return;
+    }
+
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+    const confirmRestore = window.confirm(
+      `آیا از بازیابی فایل پشتیبان «${file.name}» (${sizeMb} مگابایت) اطمینان دارید؟\nاین عملیات کتاب‌ها، تصاویر، کاربران، تنظیمات و برگه‌ها را به پایگاه داده اضافه یا به‌روزرسانی می‌کند.`
+    );
+    if (!confirmRestore) {
+      setBackupFileInputKey(Date.now());
+      return;
+    }
+
+    setIsImportingBackup(true);
+    setRestoreProgressText('در حال شروع نشست انتقال امن...');
+
+    try {
+      const currentToken = localStorage.getItem('auth_token') || currentUser?.token || token || '';
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${currentToken}`,
+        Accept: 'application/json',
+      };
+
+      // Quick validation for plain .json files to reject accidental HTML error pages early
+      if (lowerName.endsWith('.json')) {
+        const headText = await file.slice(0, 256).text();
+        if (headText.trim().startsWith('<') || headText.includes('<!DOCTYPE')) {
+          throw new Error('فایل انتخاب‌شده یک صفحه وب HTML است و ساختار دیتابیس ندارد.');
         }
-
-        let jsonContent: any;
-        try {
-          jsonContent = JSON.parse(rawContent);
-        } catch (jsonErr: any) {
-          alert('فرمت فایل انتخابی ساختار معتبر JSON ندارد. لطفاً فایل اصلی بکاپ دیتابیس را انتخاب فرمایید.');
-          return;
-        }
-
-        if (!jsonContent || (!jsonContent.data && !jsonContent.books && !jsonContent.users)) {
-          alert('فرمت فایل پشتیبان نامعتبر است. این فایل ساختار دیتابیس سامانه ترجمه کتاب را ندارد.');
-          return;
-        }
-
-        const confirmRestore = window.confirm(
-          `آیا از بازیابی و ایمپورت این فایل پشتیبان اطمینان دارید؟\nاین عملیات داده‌های پشتیبان شامل کتاب‌ها، کاربران، تنظیمات و صفحات را به پایگاه داده اضافه یا به‌روزرسانی می‌کند.`
-        );
-        if (!confirmRestore) return;
-
-        setIsImportingBackup(true);
-        const currentToken = localStorage.getItem('auth_token') || currentUser?.token || token || '';
-        const targetUrl = resolveApiUrl(`/api/admin/restore?token=${encodeURIComponent(currentToken)}`);
-
-        const res = await fetch(targetUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${currentToken}`,
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(jsonContent),
-        });
-
-        const contentType = res.headers.get('content-type') || '';
-        if (!contentType.includes('application/json')) {
-          const rawText = await res.text().catch(() => '');
-          if (res.status === 413 || rawText.includes('413') || rawText.includes('Too Large')) {
-            throw new Error('حجم فایل پشتیبان بیش از سقف وب‌سرور است (413 Request Entity Too Large).');
-          }
-          throw new Error(`خطای سرور (کد ${res.status}): سرور به جای پاسخ دیتابیس، صفحه وب بازگرداند.`);
-        }
-
-        const data = await res.json();
-        if (!res.ok || !data.success) {
-          throw new Error(data.error || 'خطا در بازیابی نسخه پشتیبان');
-        }
-
-        setSettingsToast({
-          type: 'success',
-          message: data.message || 'پایگاه داده با موفقیت بازیابی و به‌روزرسانی شد.',
-        });
-
-        // Refresh all collections
-        fetchOverview();
-        fetchAllBooks();
-        fetchUsers();
-        fetchCustomPages();
-        fetchSettings();
-        fetchCoupons();
-      } catch (err: any) {
-        alert(`خطا در بازیابی فایل پشتیبان: ${err.message}`);
-      } finally {
-        setIsImportingBackup(false);
-        setBackupFileInputKey(Date.now());
       }
-    };
-    reader.readAsText(file);
+
+      // 1. Start chunked restore session
+      const startRes = await fetch(resolveApiUrl('/api/admin/restore/start'), {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ fileName: file.name }),
+      });
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok || !startData.sessionId) {
+        throw new Error(startData.error || `خطا در شروع نشست بازیابی (کد ${startRes.status})`);
+      }
+
+      const sessionId = startData.sessionId as string;
+
+      // 2. Upload file in small 900KB slices so reverse-proxy limits (Nginx 413) are NEVER hit
+      const CHUNK_BYTES = 900 * 1024;
+      const totalSlices = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+      for (let idx = 0; idx < totalSlices; idx++) {
+        const start = idx * CHUNK_BYTES;
+        const end = Math.min(file.size, start + CHUNK_BYTES);
+        const sliceBuf = await file.slice(start, end).arrayBuffer();
+        const chunkBase64 = arrayBufferToBase64(sliceBuf);
+
+        const pct = Math.min(95, Math.round(((idx + 1) / totalSlices) * 90));
+        setRestoreProgressText(`در حال ارسال امن فایل پشتیبان... ${pct}%`);
+
+        const chunkRes = await fetch(resolveApiUrl('/api/admin/restore/chunk'), {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ sessionId, chunkBase64 }),
+        });
+        const chunkData = await chunkRes.json().catch(() => ({}));
+        if (!chunkRes.ok || !chunkData.success) {
+          throw new Error(chunkData.error || `خطا در ارسال بخش ${idx + 1} از ${totalSlices}`);
+        }
+      }
+
+      // 3. Finalize restore on server
+      setRestoreProgressText('در حال استخراج و بازیابی داده‌ها در سرور...');
+      const finRes = await fetch(resolveApiUrl('/api/admin/restore/finalize'), {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ sessionId }),
+      });
+      const finContentType = finRes.headers.get('content-type') || '';
+      if (!finContentType.includes('application/json')) {
+        throw new Error(`خطای سرور در بازیابی نهایی (کد ${finRes.status}).`);
+      }
+      const data = await finRes.json();
+      if (!finRes.ok || !data.success) {
+        throw new Error(data.error || 'خطا در بازیابی نسخه پشتیبان');
+      }
+
+      setSettingsToast({
+        type: 'success',
+        message: data.message || 'پایگاه داده با موفقیت بازیابی و به‌روزرسانی شد.',
+      });
+
+      fetchOverview();
+      fetchAllBooks();
+      fetchUsers();
+      fetchCustomPages();
+      fetchSettings();
+      fetchCoupons();
+      fetchStorageStats();
+    } catch (err: any) {
+      setSettingsToast({
+        type: 'error',
+        message: `خطا در بازیابی فایل پشتیبان: ${err?.message || 'خطای نامشخص'}`,
+      });
+    } finally {
+      setIsImportingBackup(false);
+      setRestoreProgressText('');
+      setBackupFileInputKey(Date.now());
+    }
   };
 
   // Self-Healing Disk & Snapshots Books Recovery (Safe against HTML errors)
@@ -10487,66 +10579,112 @@ AIzaSyC...`}
             {/* Database Backup & Restore Center */}
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30 shrink-0">
-                    <Database className="w-5 h-5 text-indigo-400" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="text-base font-bold text-white">مرکز پشتیبان‌گیری و بازیابی پایگاه داده (JSON Backup & Restore)</h3>
-                      <span className="text-[10px] bg-indigo-500/20 text-indigo-300 px-2 py-0.5 rounded-full border border-indigo-500/30 font-mono">
-                        نسخه ۲.۰ آفلاین
-                      </span>
+                <div className="flex items-center justify-between flex-wrap gap-3 w-full">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30 shrink-0">
+                      <Database className="w-5 h-5 text-indigo-400" />
                     </div>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      دانلود مستقیم فایل کامل پایگاه داده در مرورگر یا بازیابی و ایمپورت اطلاعات از روی فایل‌های پشتیبان قبلی
-                    </p>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-base font-bold text-white">مرکز پشتیبان‌گیری استریم، بازیابی و بهینه‌سازی حافظه</h3>
+                        <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full border border-emerald-500/30 font-mono">
+                          مناسب دیتابیس‌های حجیم (.tar.gz)
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        دانلود فشرده بدون اشغال رم مرورگر، بازیابی تکه‌تکه بدون محدودیت حجم و ذخیره‌سازی امن خارج از پوشه سورس
+                      </p>
+                    </div>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={handleOptimizeDatabase}
+                    disabled={isOptimizingDb}
+                    className="px-4 py-2 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-sky-300 font-bold text-xs flex items-center gap-2 transition disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isOptimizingDb ? 'animate-spin' : ''}`} />
+                    <span>{isOptimizingDb ? 'در حال سبک‌سازی کتاب‌ها...' : 'بهینه‌سازی و کاهش حجم دیتابیس'}</span>
+                  </button>
                 </div>
               </div>
 
+              {storageStats && (
+                <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`px-2.5 py-1 rounded-lg font-bold ${
+                        storageStats.isExternalPersistent
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      }`}
+                    >
+                      {storageStats.isExternalPersistent
+                        ? '✓ حافظه پایدار خارج از پوشه سورس فعال است (آپدیت سورس داده‌ها را پاک نمی‌کند)'
+                        : 'حالت پوشه محلی (برای محافظت کامل متغیر PERSISTENT_DATA_DIR را تنظیم کنید)'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-4 text-slate-300 font-mono text-[11px]">
+                    <span>متن کتاب‌ها: {(storageStats.booksBytes / (1024 * 1024)).toFixed(1)} MB</span>
+                    <span>مخزن تصاویر: {(storageStats.assetsBytes / (1024 * 1024)).toFixed(1)} MB ({storageStats.assetsFileCount})</span>
+                    <span>کل: {(storageStats.totalBytes / (1024 * 1024)).toFixed(1)} MB</span>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
-                {/* Action 1: Direct Download in Browser */}
+                {/* Action 1: Direct Streaming Download in Browser */}
                 <div className="bg-slate-950/70 p-4 sm:p-5 rounded-2xl border border-slate-800/90 flex flex-col justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2 text-sm font-bold text-white mb-1">
                       <Download className="w-4 h-4 text-emerald-400" />
-                      <span>دانلود مستقیم فایل پشتیبان</span>
+                      <span>دانلود استریم پشتیبان فشرده</span>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      دریافت آنی فایل کامل JSON شامل کلیدها، کاربران، کتاب‌ها، چانک‌های ترجمه‌شده، سوابق مالی و تنظیمات روی سیستم شما.
+                      پشتیبان‌گیری فشرده و مستقیم از سرور بدون محدودیت حجم دیتابیس (پیشنهادی برای دیتابیس‌های بزرگ و پرکتاب).
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadBackup}
-                    disabled={isDownloadingBackup}
-                    className="w-full px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white font-bold text-xs flex items-center justify-center gap-2 transition shadow-md shadow-emerald-500/10 disabled:opacity-50"
-                  >
-                    {isDownloadingBackup ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                    <span>{isDownloadingBackup ? 'در حال آماده‌سازی...' : 'دانلود فایل پشتیبان (JSON)'}</span>
-                  </button>
+                  <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadBackup('full')}
+                      disabled={isDownloadingBackup}
+                      className="w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white font-bold text-xs flex items-center justify-center gap-2 transition shadow-md shadow-emerald-500/10 disabled:opacity-50"
+                    >
+                      {isDownloadingBackup ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                      <span>{isDownloadingBackup ? 'در حال آماده‌سازی...' : 'پشتیبان کامل فشرده (.tar.gz)'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadBackup('light')}
+                      disabled={isDownloadingBackup}
+                      className="w-full px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-[11px] flex items-center justify-center gap-1.5 transition border border-slate-700 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5 text-teal-400" />
+                      <span>پشتیبان سریع و سبک (فقط متن و کاربران، بدون تصاویر)</span>
+                    </button>
+                  </div>
                 </div>
 
-                {/* Action 2: Import & Restore Backup */}
+                {/* Action 2: Chunked Import & Restore Backup */}
                 <div className="bg-slate-950/70 p-4 sm:p-5 rounded-2xl border border-slate-800/90 flex flex-col justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2 text-sm font-bold text-white mb-1">
                       <Upload className="w-4 h-4 text-indigo-400" />
-                      <span>ایمپورت و بازیابی (Restore)</span>
+                      <span>ایمپورت و بازیابی تکه‌تکه (Restore)</span>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      انتخاب فایل پشتیبان JSON برای بازگردانی و ادغام امن کلیدها، کتاب‌ها، کاربران و تنظیمات در دیتابیس سرور.
+                      پشتیبانی از فایل‌های <code className="text-indigo-300">.tar.gz</code>، <code className="text-indigo-300">.json.gz</code> و <code className="text-indigo-300">.json</code> با ارسال بخش‌بندی‌شده بدون خطای حجم سرور.
                     </p>
                   </div>
-                  <div>
+                  <div className="space-y-2">
                     <label className="w-full px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-2 transition shadow-md shadow-indigo-600/10 cursor-pointer text-center">
                       {isImportingBackup ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                      <span>{isImportingBackup ? 'در حال بازیابی...' : 'انتخاب فایل و بازیابی'}</span>
+                      <span>{isImportingBackup ? (restoreProgressText || 'در حال بازیابی...') : 'انتخاب فایل و بازیابی'}</span>
                       <input
                         key={backupFileInputKey}
                         type="file"
-                        accept=".json,application/json"
+                        accept=".tar.gz,.tgz,.gz,.json,application/gzip,application/json"
                         onChange={handleFileUploadForRestore}
                         disabled={isImportingBackup}
                         className="hidden"
@@ -10563,7 +10701,7 @@ AIzaSyC...`}
                       <span>اسکن و احیای کتاب‌ها از روی دیسک</span>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      اگر با آپدیت سرور کتاب‌ها ناپدید شدند، این دکمه پوشه <code className="text-amber-300 font-mono">data/books/</code> دیسک را اسکن کرده و تمام کتاب‌ها را زنده می‌کند.
+                      بررسی پوشه پایدار دیسک و بازیابی خودکار تمام کتاب‌ها و پشتیبان‌هایی که در فهرست اصلی ثبت نشده‌اند.
                     </p>
                   </div>
                   <button

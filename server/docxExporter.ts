@@ -1,6 +1,11 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import crypto from 'crypto';
 import type express from 'express';
 import sharp from 'sharp';
 import { db, type User } from './db.ts';
+import { resolveImageSourceToBuffer } from './assetStore.ts';
 import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../src/constants/themes.ts';
 import type { BookDesignConfig } from '../src/types.ts';
 
@@ -200,29 +205,62 @@ function getProportionalDocxSize(buf: Buffer): { width: number; height: number }
   };
 }
 
-async function normalizeImageBufferForDocx(dataUrl: string): Promise<{ buffer: Buffer; type: 'jpg' | 'png' | 'gif' } | null> {
+async function normalizeImageBufferForDocx(
+  imageSrc: string,
+  options: { maxWidth?: number; isCover?: boolean } = {}
+): Promise<{ buffer: Buffer; type: 'jpg' | 'png' | 'gif' } | null> {
   try {
-    const commaIdx = dataUrl.indexOf(',');
-    if (commaIdx === -1) return null;
-    const header = dataUrl.slice(0, commaIdx).toLowerCase();
-    const base64Data = dataUrl.slice(commaIdx + 1).replace(/\s+/g, '');
-    if (!base64Data) return null;
+    const resolved = resolveImageSourceToBuffer(imageSrc);
+    if (!resolved || !resolved.buffer || resolved.buffer.length < 16) return null;
 
-    let imgBuffer = Buffer.from(base64Data, 'base64');
-    if (imgBuffer.length < 16) return null;
+    let imgBuffer = resolved.buffer;
+    const maxWidth = options.maxWidth || (options.isCover ? 1400 : 1050);
 
     // Detect actual image magic bytes
     const isPng = imgBuffer[0] === 0x89 && imgBuffer[1] === 0x50 && imgBuffer[2] === 0x4e && imgBuffer[3] === 0x47;
     const isJpg = imgBuffer[0] === 0xff && imgBuffer[1] === 0xd8;
     const isGif = imgBuffer[0] === 0x47 && imgBuffer[1] === 0x49 && imgBuffer[2] === 0x46;
 
+    // For GIF animations or already small valid JPEGs/PNGs under 180KB, check dimensions quickly or keep as-is
+    if (isGif && imgBuffer.length <= 450 * 1024) {
+      return { buffer: imgBuffer, type: 'gif' };
+    }
+
+    // Optimize oversized images (> 180KB or non-standard format like WebP/AVIF) so 200+ page illustrated books
+    // never blow up Node RAM or produce 200MB unopenable Word documents.
+    const needsOptimization = (!isPng && !isJpg) || imgBuffer.length > 180 * 1024;
+    if (needsOptimization) {
+      try {
+        const meta = await sharp(imgBuffer, { limitInputPixels: 40_000_000 }).metadata();
+        const pipeline = sharp(imgBuffer, { limitInputPixels: 40_000_000 }).rotate();
+        if (meta.width && meta.width > maxWidth) {
+          pipeline.resize({ width: maxWidth, withoutEnlargement: true });
+        }
+        // Keep PNG only if it has an alpha channel and stays reasonably sized; otherwise use high-quality JPEG
+        if (meta.hasAlpha && imgBuffer.length <= 600 * 1024) {
+          const outPng = await pipeline.png({ compressionLevel: 8, palette: true }).toBuffer();
+          return { buffer: outPng, type: 'png' };
+        }
+        const outJpg = await pipeline
+          .flatten({ background: { r: 255, g: 255, b: 255 } })
+          .jpeg({ quality: options.isCover ? 88 : 82, mozjpeg: true })
+          .toBuffer();
+        return { buffer: outJpg, type: 'jpg' };
+      } catch {
+        // If sharp fails on an unusual image, fall back to original if it's already valid PNG/JPG/GIF
+        if (isPng) return { buffer: imgBuffer, type: 'png' };
+        if (isJpg) return { buffer: imgBuffer, type: 'jpg' };
+        if (isGif) return { buffer: imgBuffer, type: 'gif' };
+        return null;
+      }
+    }
+
     if (isPng) return { buffer: imgBuffer, type: 'png' };
     if (isJpg) return { buffer: imgBuffer, type: 'jpg' };
     if (isGif) return { buffer: imgBuffer, type: 'gif' };
 
-    // Convert WebP/AVIF/SVG/TIFF/octet-stream image buffers to PNG via sharp so Word always opens cleanly
-    const converted = await sharp(imgBuffer).png().toBuffer();
-    return { buffer: converted, type: 'png' };
+    const converted = await sharp(imgBuffer).jpeg({ quality: 84 }).toBuffer();
+    return { buffer: converted, type: 'jpg' };
   } catch {
     return null;
   }
@@ -236,6 +274,7 @@ interface ParsedHtmlBlock {
 
 /**
  * Safely tokenizes book HTML into ordered blocks without broken nested-div captures.
+ * Supports both inline data:image/... and externalized /api/book-assets/... image sources.
  */
 function extractHtmlBlocks(html: string): ParsedHtmlBlock[] {
   const blocks: ParsedHtmlBlock[] = [];
@@ -243,7 +282,7 @@ function extractHtmlBlocks(html: string): ParsedHtmlBlock[] {
 
   // Match fleuron dividers, footnotes, headings, paragraphs, blockquotes, list items, figcaptions, and images
   const tokenRegex =
-    /<div[^>]*class=["'][^"']*book-fleuron-divider[^"']*["'][^>]*>([\s\S]*?)<\/div>|<div[^>]*class=["'][^"']*book-footnote[^"']*["'][^>]*>([\s\S]*?)<\/div>|<(h[1-3]|p|blockquote|li|figcaption)[^>]*>([\s\S]*?)<\/\3>|<img\b[^>]*\bsrc=["'](data:[^"']+)["'][^>]*>/gi;
+    /<div[^>]*class=["'][^"']*book-fleuron-divider[^"']*["'][^>]*>([\s\S]*?)<\/div>|<div[^>]*class=["'][^"']*book-footnote[^"']*["'][^>]*>([\s\S]*?)<\/div>|<(h[1-3]|p|blockquote|li|figcaption)[^>]*>([\s\S]*?)<\/\3>|<img\b[^>]*\bsrc=["']((?:data:image\/|\/api\/book-assets\/)[^"']+)["'][^>]*>/gi;
 
   let match: RegExpExecArray | null;
   while ((match = tokenRegex.exec(html)) !== null) {
@@ -256,7 +295,7 @@ function extractHtmlBlocks(html: string): ParsedHtmlBlock[] {
       const inner = match[4] || '';
 
       // Extract any embedded images inside this block
-      const imgRegex = /<img\b[^>]*\bsrc=["'](data:[^"']+)["'][^>]*>/gi;
+      const imgRegex = /<img\b[^>]*\bsrc=["']((?:data:image\/|\/api\/book-assets\/)[^"']+)["'][^>]*>/gi;
       let imgMatch: RegExpExecArray | null;
       while ((imgMatch = imgRegex.exec(inner)) !== null) {
         blocks.push({ kind: 'img', imageDataUrl: imgMatch[1] });
@@ -328,7 +367,7 @@ function detectAndStripLeadingCoverImage(
   }
 
   const firstHtml = chapters[0].chunkHtmls[0] || '';
-  const imgMatch = /<img\b[^>]*\bsrc=["'](data:image\/[^"']+)["'][^>]*>/i.exec(firstHtml);
+  const imgMatch = /<img\b[^>]*\bsrc=["']((?:data:image\/|\/api\/book-assets\/)[^"']+)["'][^>]*>/i.exec(firstHtml);
   const firstImgSrc = imgMatch ? imgMatch[1] : '';
 
   const countWords = (h: string) =>
@@ -373,9 +412,25 @@ function detectAndStripLeadingCoverImage(
   return { coverImageSrc: resolvedCover, chapters: nextChapters };
 }
 
-export async function handleExportDocxRequest(req: express.Request, res: express.Response) {
-  try {
-    const body = req.body || {};
+interface GeneratedDocxResult {
+  buffer: Buffer;
+  cleanTitle: string;
+  safeAsciiName: string;
+}
+
+class DocxExportHttpError extends Error {
+  statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+async function generateDocxBufferForRequest(
+  body: Record<string, any>,
+  reqUser: User | null,
+  onProgress?: (percent: number, message: string) => void
+): Promise<GeneratedDocxResult> {
     const bookId = typeof body.bookId === 'string' ? body.bookId.trim() : '';
     const useAdminCopy = Boolean(body.useAdminCopy);
     const pageRange = body.pageRange && typeof body.pageRange === 'object' ? body.pageRange : undefined;
@@ -387,16 +442,18 @@ export async function handleExportDocxRequest(req: express.Request, res: express
     let incomingDesignConfig: Partial<BookDesignConfig> = (body.designConfig && typeof body.designConfig === 'object') ? body.designConfig : {};
 
     let chapterSources: Array<{ title: string; chunkHtmls: string[] }> = [];
+    const sharedSeenImgSrcs = new Set<string>();
+
+    onProgress?.(5, 'در حال خواندن محتوای کتاب از سرور...');
 
     // 1. Prefer reading full book directly from server DB/disk by bookId (avoids multi-MB Nginx 413 payload limits!)
     if (bookId && bookId !== 'placeholder_book' && !bookId.startsWith('sample_')) {
       const serverBook = db.getBookById(bookId);
       if (serverBook) {
-        const reqUser = getRequestUser(req);
         const isStaffOrAdmin = reqUser && (reqUser.role === 'admin' || reqUser.role === 'staff');
         const isOwner = reqUser && serverBook.userId === reqUser.id;
         if (serverBook.userId && !isOwner && !isStaffOrAdmin) {
-          return res.status(403).json({ error: 'شما اجازه خروجی گرفتن از این کتاب را ندارید.' });
+          throw new DocxExportHttpError(403, 'شما اجازه خروجی گرفتن از این کتاب را ندارید.');
         }
 
         const sourceData = useAdminCopy && serverBook.adminCopy ? serverBook.adminCopy : serverBook;
@@ -405,9 +462,20 @@ export async function handleExportDocxRequest(req: express.Request, res: express
         rawTranslator = rawTranslator || sourceData.translator || serverBook.translator || '';
         rawOriginalTitle = rawOriginalTitle || sourceData.originalTitle || serverBook.originalTitle || '';
 
+        const serverCoverImage = (serverBook.designConfig as any)?.coverPage?.coverImage;
+        const incomingCoverPage = (incomingDesignConfig as any)?.coverPage;
         incomingDesignConfig = {
           ...(serverBook.designConfig || {}),
           ...incomingDesignConfig,
+          coverPage: {
+            ...((serverBook.designConfig as any)?.coverPage || {}),
+            ...(incomingCoverPage || {}),
+            // Preserve server cover image if client omitted base64 to keep POST payload lightweight
+            coverImage:
+              incomingCoverPage?.coverImage !== undefined
+                ? incomingCoverPage.coverImage
+                : serverCoverImage,
+          },
         };
 
         const excludedSet = new Set<string>([
@@ -441,7 +509,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
           const cleanedTitle = cleanChapterTitle(chunk.chapterTitle || 'فصل کتاب');
           const rawHtml = chunk.translatedHtml || (chunk.translatedText ? `<p>${chunk.translatedText}</p>` : '');
           const recoveredHtml = recoverMissingChunkImages(chunk.englishText, rawHtml);
-          const sanitized = sanitizeChunkHtml(recoveredHtml, new Set<string>());
+          const sanitized = sanitizeChunkHtml(recoveredHtml, sharedSeenImgSrcs);
           if (!sanitized) continue;
 
           const isThisChunkPage = /^(صفحه|page)\s*\d+/i.test(cleanedTitle);
@@ -468,7 +536,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
     if (chapterSources.length === 0 && Array.isArray(body.chapters) && body.chapters.length > 0) {
       for (const ch of body.chapters) {
         if (!ch) continue;
-        const html = sanitizeChunkHtml(String(ch.htmlContent || ''), new Set<string>());
+        const html = sanitizeChunkHtml(String(ch.htmlContent || ''), sharedSeenImgSrcs);
         if (html) {
           chapterSources.push({
             title: cleanChapterTitle(ch.title || ''),
@@ -479,8 +547,10 @@ export async function handleExportDocxRequest(req: express.Request, res: express
     }
 
     if (chapterSources.length === 0) {
-      return res.status(400).json({ error: 'محتوای ترجمه‌شده‌ای برای تولید فایل Word وجود ندارد.' });
+      throw new DocxExportHttpError(400, 'محتوای ترجمه‌شده‌ای برای تولید فایل Word وجود ندارد.');
     }
+
+    onProgress?.(15, 'در حال صفحه‌آرایی و پردازش فصول و تصاویر کتاب...');
 
     const docx = await import('docx');
     const {
@@ -620,7 +690,7 @@ export async function handleExportDocxRequest(req: express.Request, res: express
 
     let coverImageSection: any = null;
     if (coverImageSrc) {
-      const normCover = await normalizeImageBufferForDocx(coverImageSrc);
+      const normCover = await normalizeImageBufferForDocx(coverImageSrc, { isCover: true });
       if (normCover) {
         try {
           const origMeta = getImageDimensions(normCover.buffer);
@@ -933,10 +1003,13 @@ export async function handleExportDocxRequest(req: express.Request, res: express
         );
       }
 
+      const totalChunksAll = Math.max(1, chapterSources.reduce((acc, c) => acc + c.chunkHtmls.length, 0));
       for (const chunkHtml of ch.chunkHtmls) {
         processedChunkCounter++;
-        // Cooperative yield every 15 chunks so Node event loop never stalls on 200-500+ page books
-        if (processedChunkCounter % 15 === 0) {
+        // Cooperative yield every 8 chunks so Node event loop never stalls on 200-600+ page books
+        if (processedChunkCounter % 8 === 0) {
+          const pct = Math.min(82, 18 + Math.round((processedChunkCounter / totalChunksAll) * 64));
+          onProgress?.(pct, `در حال پردازش بخش ${processedChunkCounter} از ${totalChunksAll}...`);
           await new Promise<void>(resolve => setImmediate(resolve));
         }
 
@@ -1230,18 +1303,197 @@ export async function handleExportDocxRequest(req: express.Request, res: express
       ],
     });
 
+    onProgress?.(88, 'در حال بسته‌بندی نهایی فایل Word (.docx)...');
     const buffer = await Packer.toBuffer(doc);
     const safeAsciiName = `book-${(bookId || 'export').replace(/[^a-zA-Z0-9_-]/g, '')}.docx`;
-    const utf8FileName = encodeURIComponent(`${cleanTitle}.docx`);
+    onProgress?.(100, 'فایل Word آماده دانلود است.');
+
+    return { buffer, cleanTitle, safeAsciiName };
+}
+
+// ==========================================
+// Async Background DOCX Export Job Store
+// Prevents Nginx/Cloudflare 60s HTTP timeout on heavy 150-1000+ page books
+// ==========================================
+interface DocxExportJob {
+  id: string;
+  userId: string;
+  status: 'processing' | 'completed' | 'failed';
+  progressPercent: number;
+  message: string;
+  error?: string;
+  filePath?: string;
+  cleanTitle?: string;
+  safeAsciiName?: string;
+  sizeBytes?: number;
+  createdAt: number;
+}
+
+const docxJobs = new Map<string, DocxExportJob>();
+const DOCX_JOB_TTL_MS = 15 * 60 * 1000;
+const DOCX_JOB_ID_REGEX = /^[a-f0-9]{24,32}$/;
+
+function cleanupExpiredDocxJobs() {
+  const now = Date.now();
+  for (const [id, job] of docxJobs.entries()) {
+    if (now - job.createdAt > DOCX_JOB_TTL_MS) {
+      if (job.filePath) {
+        try {
+          if (fs.existsSync(job.filePath)) fs.unlinkSync(job.filePath);
+        } catch {}
+      }
+      docxJobs.delete(id);
+    }
+  }
+}
+
+export async function handleStartDocxExportJob(req: express.Request, res: express.Response) {
+  try {
+    cleanupExpiredDocxJobs();
+    const reqUser = getRequestUser(req);
+    const body = req.body || {};
+    const bookId = typeof body.bookId === 'string' ? body.bookId.trim() : '';
+
+    // Pre-validate ownership synchronously before spawning background build
+    if (bookId && bookId !== 'placeholder_book' && !bookId.startsWith('sample_')) {
+      const serverBook = db.getBookById(bookId);
+      if (!serverBook) {
+        return res.status(404).json({ error: 'کتاب مورد نظر یافت نشد.' });
+      }
+      const isStaffOrAdmin = reqUser && (reqUser.role === 'admin' || reqUser.role === 'staff');
+      const isOwner = reqUser && serverBook.userId === reqUser.id;
+      if (serverBook.userId && !isOwner && !isStaffOrAdmin) {
+        return res.status(403).json({ error: 'شما اجازه خروجی گرفتن از این کتاب را ندارید.' });
+      }
+    }
+
+    const jobId = crypto.randomBytes(16).toString('hex');
+    const job: DocxExportJob = {
+      id: jobId,
+      userId: reqUser?.id || 'guest',
+      status: 'processing',
+      progressPercent: 2,
+      message: 'در حال آماده‌سازی تولید فایل Word در سرور...',
+      createdAt: Date.now(),
+    };
+    docxJobs.set(jobId, job);
+
+    // Run heavy DOCX generation asynchronously so HTTP response returns immediately (zero proxy timeout)
+    setImmediate(async () => {
+      try {
+        const result = await generateDocxBufferForRequest(body, reqUser, (pct, msg) => {
+          job.progressPercent = pct;
+          job.message = msg;
+        });
+        const tmpFilePath = path.join(os.tmpdir(), `bt_docx_${jobId}.docx`);
+        fs.writeFileSync(tmpFilePath, result.buffer);
+        job.filePath = tmpFilePath;
+        job.cleanTitle = result.cleanTitle;
+        job.safeAsciiName = result.safeAsciiName;
+        job.sizeBytes = result.buffer.length;
+        job.progressPercent = 100;
+        job.message = 'فایل Word با موفقیت آماده شد.';
+        job.status = 'completed';
+      } catch (err: any) {
+        console.error(`[Export Docx Job ${jobId} Error]:`, err);
+        job.status = 'failed';
+        job.error = err?.message || 'خطا در ساخت فایل Word در سرور';
+        job.message = job.error || 'خطا در ساخت فایل Word';
+      }
+    });
+
+    return res.status(202).json({
+      success: true,
+      jobId,
+      status: job.status,
+      progressPercent: job.progressPercent,
+      message: job.message,
+    });
+  } catch (err: any) {
+    console.error('[Start Docx Job Error]:', err);
+    return res.status(500).json({ error: err?.message || 'خطا در شروع ساخت فایل Word' });
+  }
+}
+
+export function handleGetDocxExportJobStatus(req: express.Request, res: express.Response) {
+  const jobId = String(req.params.jobId || '');
+  if (!DOCX_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'شناسه عملیات نامعتبر است.' });
+  }
+  const job = docxJobs.get(jobId);
+  if (!job) {
+    return res.status(404).json({ error: 'عملیات خروجی یافت نشد یا منقضی شده است.' });
+  }
+  const reqUser = getRequestUser(req);
+  const isStaffOrAdmin = reqUser && (reqUser.role === 'admin' || reqUser.role === 'staff');
+  if (job.userId !== 'guest' && (!reqUser || (reqUser.id !== job.userId && !isStaffOrAdmin))) {
+    return res.status(403).json({ error: 'دسترسی غیرمجاز به عملیات خروجی.' });
+  }
+
+  return res.json({
+    jobId: job.id,
+    status: job.status,
+    progressPercent: job.progressPercent,
+    message: job.message,
+    error: job.error,
+    sizeBytes: job.sizeBytes,
+    fileName: job.cleanTitle ? `${job.cleanTitle}.docx` : undefined,
+  });
+}
+
+export function handleDownloadDocxExportJob(req: express.Request, res: express.Response) {
+  const jobId = String(req.params.jobId || '');
+  if (!DOCX_JOB_ID_REGEX.test(jobId)) {
+    return res.status(400).json({ error: 'شناسه عملیات نامعتبر است.' });
+  }
+  const job = docxJobs.get(jobId);
+  if (!job || job.status !== 'completed' || !job.filePath || !fs.existsSync(job.filePath)) {
+    return res.status(404).json({ error: 'فایل Word آماده نشده یا منقضی شده است.' });
+  }
+  const reqUser = getRequestUser(req);
+  const isStaffOrAdmin = reqUser && (reqUser.role === 'admin' || reqUser.role === 'staff');
+  if (job.userId !== 'guest' && (!reqUser || (reqUser.id !== job.userId && !isStaffOrAdmin))) {
+    return res.status(403).json({ error: 'دسترسی غیرمجاز به دانلود فایل.' });
+  }
+
+  const utf8FileName = encodeURIComponent(`${job.cleanTitle || 'book'}.docx`);
+  const safeAsciiName = job.safeAsciiName || 'book-export.docx';
+
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${utf8FileName}`);
+  if (job.sizeBytes) {
+    res.setHeader('Content-Length', String(job.sizeBytes));
+  }
+
+  const stream = fs.createReadStream(job.filePath);
+  stream.on('error', (err) => {
+    console.error('[Download Docx Job Stream Error]:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'خطا در ارسال فایل Word.' });
+    } else {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+}
+
+export async function handleExportDocxRequest(req: express.Request, res: express.Response) {
+  try {
+    req.setTimeout(300_000);
+    res.setTimeout(300_000);
+    const reqUser = getRequestUser(req);
+    const result = await generateDocxBufferForRequest(req.body || {}, reqUser);
+    const utf8FileName = encodeURIComponent(`${result.cleanTitle}.docx`);
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${utf8FileName}`);
-    res.setHeader('Content-Length', String(buffer.length));
-    return res.send(buffer);
+    res.setHeader('Content-Disposition', `attachment; filename="${result.safeAsciiName}"; filename*=UTF-8''${utf8FileName}`);
+    res.setHeader('Content-Length', String(result.buffer.length));
+    return res.send(result.buffer);
   } catch (err: any) {
     console.error('[Export Docx Server Error]:', err);
     if (!res.headersSent) {
-      return res.status(500).json({ error: err?.message || 'خطا در ساخت فایل Word در سرور' });
+      const code = err instanceof DocxExportHttpError ? err.statusCode : 500;
+      return res.status(code).json({ error: err?.message || 'خطا در ساخت فایل Word در سرور' });
     }
   }
 }

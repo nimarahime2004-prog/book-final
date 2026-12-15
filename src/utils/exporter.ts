@@ -521,7 +521,7 @@ export function extractLeadingCoverImageFromChapters(
       ? firstCh.sections[0].html
       : firstCh.htmlContent || '';
 
-  const imgRegex = /<img\b[^>]*\bsrc=["'](data:image\/[^"']+)["'][^>]*>/i;
+  const imgRegex = /<img\b[^>]*\bsrc=["']((?:data:image\/|\/api\/book-assets\/)[^"']+)["'][^>]*>/i;
   const firstImgMatch = imgRegex.exec(firstHtml);
   const firstImgSrc = firstImgMatch ? firstImgMatch[1] : '';
 
@@ -1523,13 +1523,13 @@ export interface DocxExportOptions {
   useAdminCopy?: boolean;
   pageRange?: { start?: number; end?: number };
   forceInline?: boolean;
+  onProgress?: (percent: number, message: string) => void;
 }
 
 /**
  * Downloads high-fidelity Persian DOCX file.
- * Sends a lightweight ~1KB `{ bookId, designConfig, pageRange }` request to /api/export/docx so the server
- * builds the document directly from disk without uploading tens of megabytes through Nginx (prevents 413/timeouts),
- * and avoids crashing browser RAM on >100-page books.
+ * Uses async background job generation (`/api/export/docx/start` -> poll -> download) so even 200-1000+ page
+ * illustrated books NEVER trigger Nginx/Cloudflare 60-second HTTP timeouts or 413 payload errors.
  */
 export async function downloadDocx(project: BookProject, options?: DocxExportOptions): Promise<boolean> {
   const hasServerBookId = Boolean(
@@ -1549,7 +1549,10 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
 
   const token =
     typeof window !== 'undefined' ? localStorage.getItem('auth_token') || '' : '';
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
   const triggerBlobDownload = (blob: Blob) => {
@@ -1563,27 +1566,115 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   };
 
+  // Ensure designConfig never carries a multi-MB base64 coverImage into the DOCX export POST payload (prevents Nginx 413)
+  let slimDesignConfig = project.designConfig ? { ...project.designConfig } : undefined;
+  const rawCoverImg = slimDesignConfig?.coverPage?.coverImage;
+  if (typeof rawCoverImg === 'string' && rawCoverImg.startsWith('data:image/') && rawCoverImg.length > 60_000) {
+    let uploadedCoverUrl = '';
+    if (token) {
+      try {
+        options?.onProgress?.(3, 'در حال بارگذاری بهینه تصویر جلد...');
+        const upRes = await fetch(resolveApiUrl('/api/book-assets/upload'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ dataUrl: rawCoverImg }),
+        });
+        if (upRes.ok) {
+          const upData = await upRes.json().catch(() => ({}));
+          if (upData?.url) uploadedCoverUrl = upData.url;
+        }
+      } catch {
+        // ignore upload failure and omit oversized base64 so server falls back to saved cover
+      }
+    }
+    slimDesignConfig = {
+      ...slimDesignConfig!,
+      coverPage: {
+        ...(slimDesignConfig!.coverPage || {}),
+        coverImage: uploadedCoverUrl || undefined,
+      },
+    };
+  }
+
   let lastServerError = '';
 
-  // 1. Primary Path: Lightweight bookId-based Server DOCX Generation (prevents Nginx 413 & browser OOM)
+  // 1. Primary Path: Async Background Server DOCX Job (zero Nginx 60s timeout & zero 413 payload limit!)
   if (hasServerBookId && !options?.forceInline) {
+    const jobPayload = {
+      bookId: project.id,
+      title: project.title || project.originalTitle || 'کتاب ترجمه شده',
+      author: project.author,
+      translator: project.translator || '',
+      originalTitle: project.originalTitle,
+      designConfig: slimDesignConfig,
+      useAdminCopy: Boolean(options?.useAdminCopy),
+      pageRange: options?.pageRange,
+    };
+
     try {
+      options?.onProgress?.(5, 'در حال ارسال درخواست تولید فایل Word به سرور...');
+      const startRes = await fetch(resolveApiUrl('/api/export/docx/start'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(jobPayload),
+      });
+
+      const startContentType = startRes.headers.get('content-type') || '';
+      if (startRes.ok && startContentType.includes('application/json')) {
+        const startData = await startRes.json();
+        const jobId = startData?.jobId as string;
+
+        if (jobId) {
+          // Poll job status until completed or failed (up to 6 minutes for huge 1000-page illustrated books)
+          const pollStartedAt = Date.now();
+          while (Date.now() - pollStartedAt < 360_000) {
+            await new Promise((r) => setTimeout(r, 1200));
+            const statusRes = await fetch(resolveApiUrl(`/api/export/docx/status/${jobId}`), {
+              headers: token ? { Authorization: `Bearer ${token}`, Accept: 'application/json' } : { Accept: 'application/json' },
+            });
+            const statusCt = statusRes.headers.get('content-type') || '';
+            if (!statusRes.ok || !statusCt.includes('application/json')) {
+              continue;
+            }
+            const statusData = await statusRes.json();
+            if (typeof statusData.progressPercent === 'number') {
+              options?.onProgress?.(statusData.progressPercent, statusData.message || 'در حال تولید فایل Word...');
+            }
+            if (statusData.status === 'completed') {
+              options?.onProgress?.(98, 'در حال دریافت فایل نهایی Word...');
+              const dlRes = await fetch(resolveApiUrl(`/api/export/docx/download/${jobId}`), {
+                headers: token ? { Authorization: `Bearer ${token}` } : {},
+              });
+              const dlCt = dlRes.headers.get('content-type') || '';
+              if (dlRes.ok && !dlCt.includes('text/html') && !dlCt.includes('application/json')) {
+                const blob = await dlRes.blob();
+                if (blob && blob.size > 100) {
+                  options?.onProgress?.(100, 'فایل Word با موفقیت دانلود شد.');
+                  triggerBlobDownload(blob);
+                  return true;
+                }
+              }
+              throw new Error('خطا در دریافت فایل آماده شده Word از سرور.');
+            }
+            if (statusData.status === 'failed') {
+              throw new Error(statusData.error || statusData.message || 'خطا در تولید فایل Word در سرور.');
+            }
+          }
+          throw new Error('زمان تولید فایل Word بسیار طولانی شد. لطفاً کتاب را در دو بازه صفحه‌ای ذخیره کنید.');
+        }
+      } else if (startRes.status === 403 || startRes.status === 401) {
+        const errJson = startContentType.includes('application/json') ? await startRes.json().catch(() => ({})) : {};
+        throw new Error(errJson.error || 'دسترسی به خروجی این کتاب مجاز نیست.');
+      }
+
+      // Direct fallback if async job endpoint was unavailable (e.g., 404 on legacy server)
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 180000); // 3 min ceiling for huge 500+ page books
+      const timeoutId = setTimeout(() => controller.abort(), 180000);
       const res = await fetch(resolveApiUrl('/api/export/docx'), {
         method: 'POST',
         headers,
         signal: controller.signal,
-        body: JSON.stringify({
-          bookId: project.id,
-          title: project.title || project.originalTitle || 'کتاب ترجمه شده',
-          author: project.author,
-          translator: project.translator || '',
-          originalTitle: project.originalTitle,
-          designConfig: project.designConfig,
-          useAdminCopy: Boolean(options?.useAdminCopy),
-          pageRange: options?.pageRange,
-        }),
+        body: JSON.stringify(jobPayload),
       });
       clearTimeout(timeoutId);
 
@@ -1596,7 +1687,6 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
         }
       }
 
-      // Safely extract server error without throwing JSON parse error on HTML gateway pages
       const errText = await res.text().catch(() => '');
       if (errText && !errText.trim().startsWith('<')) {
         try {
@@ -1609,7 +1699,6 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
         lastServerError = `پاسخ نامعتبر از سرور (${res.status})`;
       }
 
-      // Only fall through to inline payload if server returned 404/400 (book not saved in server DB)
       if (res.status !== 404 && res.status !== 400 && res.status >= 400 && res.status < 500) {
         throw new Error(lastServerError);
       }
@@ -1619,7 +1708,7 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
       } else if (err?.message && !lastServerError) {
         lastServerError = err.message;
       }
-      console.warn('Lightweight server docx request failed:', lastServerError);
+      console.warn('Server docx request failed:', lastServerError);
     }
   }
 

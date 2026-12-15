@@ -149,6 +149,7 @@ export default function App() {
   // Active translation chunk in workspace
   const [activeChunkId, setActiveChunkId] = useState<string>('');
   const [loadingWorkspaceBookId, setLoadingWorkspaceBookId] = useState<string | null>(null);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<string | null>(null);
   const [isBatchTranslating, setIsBatchTranslating] = useState(false);
   const [isStoppingBatch, setIsStoppingBatch] = useState(false);
   const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, secondsToNextCall: 0 });
@@ -443,7 +444,7 @@ export default function App() {
   // Dynamically sets document.title to the current book's title during print,
   // preventing the platform branding from printing in PDF headers, and cooperates
   // asynchronously across large books so Chrome never pops "Page Unresponsive".
-  const handlePrintPdf = useCallback(async (options?: { pageRange?: { start?: number; end?: number }; book?: BookProject }) => {
+  const handlePrintPdf = useCallback(async (options?: { pageRange?: { start?: number; end?: number }; book?: BookProject; designConfig?: BookProject['designConfig'] }) => {
     const baseBook = options?.book || booksRef.current.find((b) => b.id === activeBookIdRef.current) || project;
     if (!baseBook) return;
 
@@ -452,8 +453,13 @@ export default function App() {
     setPrintStatusMessage('درحال دریافت و آماده‌سازی بخش‌های کتاب...');
 
     const needsLoad = !Array.isArray(baseBook.chunks) || baseBook.chunks.length === 0;
-    const loadedBook = (needsLoad ? await ensureBookChunksLoaded(baseBook, true) : baseBook) || baseBook;
+    const rawLoadedBook = (needsLoad ? await ensureBookChunksLoaded(baseBook, true) : baseBook) || baseBook;
     if (printCancelRef.current) return;
+
+    // ALWAYS preserve the freshest designConfig chosen in ExportDesignModal (watermark, bg color, cover, etc.)
+    const loadedBook: BookProject = options?.designConfig
+      ? { ...rawLoadedBook, designConfig: options.designConfig }
+      : rawLoadedBook;
 
     const chunks = loadedBook.chunks || [];
     const pageRange = options?.pageRange;
@@ -673,17 +679,39 @@ export default function App() {
 
     try {
       isFetchingChunksRef.current[targetId] = true;
+      setWorkspaceLoadError(null);
       const token = authToken || (typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY_AUTH_TOKEN) : '') || '';
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = { Accept: 'application/json' };
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      // 15-second timeout safeguard so a stalled network request never freezes the page
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      // 60-second timeout with 1 automatic retry for large books so slow connections never stall editing
+      let res: Response | null = null;
+      let lastErr: any = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 60000);
+        try {
+          res = await fetch(`/api/books/${targetId}`, { headers, signal: controller.signal });
+          clearTimeout(timeoutId);
+          if (res.ok || res.status === 403 || res.status === 404) break;
+        } catch (err) {
+          clearTimeout(timeoutId);
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 800));
+          }
+        }
+      }
 
-      const res = await fetch(`/api/books/${targetId}`, { headers, signal: controller.signal });
-      clearTimeout(timeoutId);
+      if (!res) {
+        throw lastErr || new Error('پاسخی از سرور دریافت نشد.');
+      }
+
       if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          throw new Error('سرور پاسخ معتبر برای محتوای کتاب ارسال نکرد.');
+        }
         const data = await res.json();
         if (data.book) {
           const serverChunks: BookChunk[] = Array.isArray(data.book.chunks) ? data.book.chunks : [];
@@ -725,6 +753,7 @@ export default function App() {
 
           const fullBook: BookProject = {
             ...data.book,
+            designConfig: currentBook?.designConfig || data.book.designConfig,
             chunks: mergedChunks,
             glossary: Array.isArray(data.book.glossary) ? data.book.glossary : [],
           };
@@ -733,6 +762,7 @@ export default function App() {
             booksRef.current = next;
             return next;
           });
+          setWorkspaceLoadError(null);
           return fullBook;
         }
       } else if (res.status === 403 || res.status === 404) {
@@ -742,10 +772,18 @@ export default function App() {
           booksRef.current = next;
           return next;
         });
+        setWorkspaceLoadError('کتاب مورد نظر یافت نشد یا دسترسی به آن محدود شده است.');
         return null;
+      } else {
+        setWorkspaceLoadError(`خطا در بارگذاری کتاب (کد ${res.status}). لطفاً مجدداً تلاش کنید.`);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.warn('Error loading book chunks', e);
+      setWorkspaceLoadError(
+        e?.name === 'AbortError'
+          ? 'زمان بارگذاری کتاب به پایان رسید. لطفاً دکمه تلاش مجدد را بزنید.'
+          : 'خطا در دریافت محتوای کتاب از سرور. لطفاً اتصال اینترنت را بررسی و مجدداً تلاش کنید.'
+      );
     } finally {
       isFetchingChunksRef.current[targetId] = false;
     }
@@ -1746,7 +1784,7 @@ export default function App() {
               onClose={() => setIsDesignModalOpen(false)}
               project={project}
               onUpdateDesign={(config) => handleUpdateProject({ ...project, designConfig: config })}
-              onPrintPdf={(pageRange) => handlePrintPdf({ pageRange })}
+              onPrintPdf={(pageRange, designConfig) => handlePrintPdf({ pageRange, designConfig })}
               onUpdateProject={handleUpdateProject}
               onDeleteChunk={handleDeleteChunk}
             />
@@ -1756,30 +1794,68 @@ export default function App() {
     );
   }
 
-  // If workspace chunks are still being fetched from the server, show a dedicated loading screen with return button
+  // If workspace chunks are still being fetched from the server, or failed to load, show a dedicated screen with retry & return buttons
   const isFetchingChunks = loadingWorkspaceBookId === activeBookId || Boolean(activeBookId && isFetchingChunksRef.current[activeBookId]);
-  if (isFetchingChunks && (!project.chunks || project.chunks.length === 0)) {
+  if ((isFetchingChunks || workspaceLoadError) && (!project.chunks || project.chunks.length === 0)) {
     return (
       <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center gap-4 text-slate-300 p-6 font-['Vazirmatn'] selection:bg-amber-500/30">
-        <div className="relative">
-          <div className="w-14 h-14 border-4 border-indigo-500/20 border-t-indigo-500 rounded-full animate-spin"></div>
-          <div className="absolute inset-0 flex items-center justify-center text-indigo-400 font-bold text-sm">
-            📖
-          </div>
-        </div>
-        <div className="text-center space-y-1.5 max-w-sm">
-          <h3 className="text-base font-bold text-white">در حال آماده‌سازی و بارگذاری محتوای کتاب...</h3>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            محتوا و ترجمه‌های کتاب در حال دریافت از سرور می‌باشند. لطفاً چند لحظه شکیبا باشید.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => setCurrentView('dashboard')}
-          className="mt-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold border border-slate-700 transition flex items-center gap-2 shadow-lg"
-        >
-          <span>← بازگشت به میز کاربری</span>
-        </button>
+        {workspaceLoadError && !isFetchingChunks ? (
+          <>
+            <div className="w-14 h-14 rounded-2xl bg-red-500/15 border border-red-500/30 flex items-center justify-center text-red-400 text-2xl">
+              ⚠️
+            </div>
+            <div className="text-center space-y-1.5 max-w-md">
+              <h3 className="text-base font-bold text-white">خطا در باز کردن محیط ویرایش کتاب</h3>
+              <p className="text-xs text-red-300 leading-relaxed">{workspaceLoadError}</p>
+            </div>
+            <div className="flex items-center gap-3 mt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!activeBookId) return;
+                  setWorkspaceLoadError(null);
+                  setLoadingWorkspaceBookId(activeBookId);
+                  ensureBookChunksLoaded(activeBookId, true).finally(() => setLoadingWorkspaceBookId(null));
+                }}
+                className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition shadow-lg"
+              >
+                تلاش مجدد برای باز کردن کتاب
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceLoadError(null);
+                  setCurrentView('dashboard');
+                }}
+                className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold border border-slate-700 transition"
+              >
+                ← بازگشت به میز کاربری
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="relative">
+              <div className="w-14 h-14 border-4 border-indigo-500/20 border-t-indigo-500 rounded-full animate-spin"></div>
+              <div className="absolute inset-0 flex items-center justify-center text-indigo-400 font-bold text-sm">
+                📖
+              </div>
+            </div>
+            <div className="text-center space-y-1.5 max-w-sm">
+              <h3 className="text-base font-bold text-white">در حال آماده‌سازی و بارگذاری محتوای کتاب...</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                محتوا و ترجمه‌های کتاب در حال دریافت از سرور می‌باشند. لطفاً چند لحظه شکیبا باشید.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCurrentView('dashboard')}
+              className="mt-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold border border-slate-700 transition flex items-center gap-2 shadow-lg"
+            >
+              <span>← بازگشت به میز کاربری</span>
+            </button>
+          </>
+        )}
       </div>
     );
   }
@@ -1889,7 +1965,7 @@ export default function App() {
               onRetryFailedChunks={handleRetryFailedChunks}
               onUpdateChunkHtml={(chunkId: string, newHtml: string) => {
                 const isFilled = typeof newHtml === 'string' && newHtml.trim().length > 0;
-                const updated = project.chunks.map((c) =>
+                const updatedChunks = project.chunks.map((c) =>
                   c.id === chunkId ? {
                     ...c,
                     translatedHtml: newHtml,
@@ -1898,7 +1974,21 @@ export default function App() {
                     translatedAt: isFilled ? (c.translatedAt || Date.now()) : c.translatedAt,
                   } : c
                 );
-                handleUpdateProject({ ...project, chunks: updated });
+                const updatedBook = { ...project, chunks: updatedChunks };
+                booksRef.current = booksRef.current.map((b) => (b.id === updatedBook.id ? updatedBook : b));
+                setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+
+                // Persist via lightweight single-chunk endpoint so editing large 200+ page books never sends multi-MB payloads
+                if (authToken && project.id && project.id !== 'placeholder_book' && !project.id.startsWith('sample_')) {
+                  fetch(`/api/books/${project.id}/chunks/${chunkId}`, {
+                    method: 'PUT',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${authToken}`,
+                    },
+                    body: JSON.stringify({ translatedHtml: newHtml }),
+                  }).catch((err) => console.warn('Single chunk save failed:', err));
+                }
               }}
               onDeleteChunk={handleDeleteChunk}
               onToggleExcludeChunk={handleToggleExcludeChunk}
@@ -1986,7 +2076,7 @@ export default function App() {
         onClose={() => setIsDesignModalOpen(false)}
         project={project}
         onUpdateDesign={(config) => handleUpdateProject({ ...project, designConfig: config })}
-        onPrintPdf={(pageRange) => handlePrintPdf({ pageRange })}
+        onPrintPdf={(pageRange, designConfig) => handlePrintPdf({ pageRange, designConfig })}
         onUpdateProject={handleUpdateProject}
         onDeleteChunk={handleDeleteChunk}
       />

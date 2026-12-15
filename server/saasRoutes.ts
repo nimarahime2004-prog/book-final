@@ -1,3 +1,4 @@
+import fs from 'fs';
 import express from 'express';
 import crypto from 'crypto';
 import { db, type User, type BookRecord, type BookChunkRecord, type TranslationJob, type TransactionRecord, type ApiKeyConfig, DEFAULT_ROBOTS_TXT, DEFAULT_LLMS_TXT } from './db.ts';
@@ -7,12 +8,29 @@ import { sendRealOtpSms } from './smsService.ts';
 import { zarinpalService } from './zarinpalService.ts';
 import { bitpayService } from './bitpayService.ts';
 import { bookCacheManager } from './bookCacheManager.ts';
-import { handleExportDocxRequest } from './docxExporter.ts';
+import {
+  handleExportDocxRequest,
+  handleStartDocxExportJob,
+  handleGetDocxExportJobStatus,
+  handleDownloadDocxExportJob,
+} from './docxExporter.ts';
 import {
   handleStartProtectedPdf,
   handleAppendProtectedPdfPages,
   handleFinalizeProtectedPdf,
 } from './protectedPdf.ts';
+import {
+  getMimeTypeForAsset,
+  getSafeAssetFilePath,
+  saveBase64ImageAsAsset,
+} from './assetStore.ts';
+import {
+  startRestoreSession,
+  appendRestoreChunk,
+  finalizeRestoreSession,
+  streamArchiveBackupToResponse,
+  streamJsonBackupToResponse,
+} from './backupManager.ts';
 
 // Helper to extract authenticated user from Authorization header
 export function getAuthUser(req: express.Request): User | null {
@@ -1128,7 +1146,32 @@ ${urls.map((u) => `  <url>
     return res.json({ books });
   });
 
-  // Get single book
+  // Serve deduplicated externalized book image assets safely (strict allowlist + immutable cache)
+  app.get('/api/book-assets/:filename', (req, res) => {
+    const filePath = getSafeAssetFilePath(req.params.filename);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).end();
+    }
+    res.setHeader('Content-Type', getMimeTypeForAsset(req.params.filename));
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.sendFile(filePath);
+  });
+
+  // Upload a base64 image (e.g. book cover) once and get back a lightweight /api/book-assets/... URL
+  app.post('/api/book-assets/upload', requireAuth, (req, res) => {
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+    if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+      return res.status(400).json({ error: 'تصویر نامعتبر است.' });
+    }
+    const result = saveBase64ImageAsAsset(dataUrl);
+    if (!result.extracted) {
+      return res.status(400).json({ error: 'فرمت تصویر پشتیبانی نمی‌شود.' });
+    }
+    return res.json({ success: true, url: result.url });
+  });
+
+  // Get single book (omits duplicate adminCopy & internal contextCache for fast, crash-free editing)
   app.get('/api/books/:id', requireAuth, (req, res) => {
     const user = (req as any).user as User;
     const book = db.getBookById(req.params.id);
@@ -1144,9 +1187,12 @@ ${urls.map((u) => `  <url>
       return res.status(403).json({ error: 'شما دسترسی به این کتاب را ندارید.' });
     }
 
+    const { adminCopy, contextCache, ...lightBook } = book as any;
+
     return res.json({
       book: {
-        ...book,
+        ...lightBook,
+        hasAdminCopy: Boolean(adminCopy),
         chunks: Array.isArray(book.chunks) ? book.chunks : [],
         glossary: Array.isArray(book.glossary) ? book.glossary : [],
       },
@@ -1292,10 +1338,19 @@ ${urls.map((u) => `  <url>
     if (targetLanguage) book.targetLanguage = targetLanguage;
 
     if (Array.isArray(chunks) && chunks.length > 0) {
-      // Safely merge incoming chunks: if incoming chunk has empty translatedHtml but server has existing translatedHtml, preserve it!
+      // Safely merge incoming chunks in O(N): preserve existing server translatedHtml if incoming is empty
       const existingChunks = Array.isArray(book.chunks) ? book.chunks : [];
+      const byId = new Map<string, any>();
+      const byCoord = new Map<string, any>();
+      for (const c of existingChunks) {
+        if (c?.id) byId.set(c.id, c);
+        byCoord.set(`${c.chapterNumber}:${c.chunkNumber}`, c);
+      }
+
       book.chunks = chunks.map((incChunk: any) => {
-        const exist = existingChunks.find((c: any) => c.id === incChunk.id || (c.chunkNumber === incChunk.chunkNumber && c.chapterNumber === incChunk.chapterNumber));
+        const exist =
+          (incChunk?.id ? byId.get(incChunk.id) : undefined) ||
+          byCoord.get(`${incChunk.chapterNumber}:${incChunk.chunkNumber}`);
         if (exist) {
           const incHasHtml = typeof incChunk.translatedHtml === 'string' && incChunk.translatedHtml.trim().length > 0;
           const existHasHtml = typeof exist.translatedHtml === 'string' && exist.translatedHtml.trim().length > 0;
@@ -1318,7 +1373,8 @@ ${urls.map((u) => `  <url>
     if (designConfig) (book as any).designConfig = designConfig;
 
     const savedBook = db.saveBook(book);
-    return res.json({ success: true, book: savedBook });
+    const { adminCopy, contextCache, ...lightSaved } = savedBook as any;
+    return res.json({ success: true, book: lightSaved });
   });
 
   // Delete book
@@ -1658,7 +1714,10 @@ ${urls.map((u) => `  <url>
     });
   });
 
-  // High-Capacity Server-Side DOCX Generation (Engineered for books with 100 to 1000+ pages)
+  // High-Capacity Server-Side DOCX Generation (Async Job + Direct Fallback for 100 to 1000+ page books)
+  app.post('/api/export/docx/start', handleStartDocxExportJob);
+  app.get('/api/export/docx/status/:jobId', handleGetDocxExportJobStatus);
+  app.get('/api/export/docx/download/:jobId', handleDownloadDocxExportJob);
   app.post('/api/export/docx', handleExportDocxRequest);
   app.post('/api/export/protected-pdf/start', handleStartProtectedPdf);
   app.post('/api/export/protected-pdf/append', handleAppendProtectedPdfPages);
@@ -3526,21 +3585,146 @@ ${urls.map((u) => `  <url>
     return res.json({ success: true });
   });
 
-  // Admin Backup / Export Database (JSON format with complete snapshot)
-  app.get(['/api/admin/backup', '/api/admin/backup/download'], requireStaffOrAdmin, (req, res) => {
+  // Short-lived single-use backup download tickets so browsers stream multi-100MB backups natively without JWT in URL
+  const backupDownloadTickets = new Map<string, { format: 'archive' | 'json'; includeAssets: boolean; gzip: boolean; expiresAt: number }>();
+
+  app.post('/api/admin/backup/ticket', requireStaffOrAdmin, (req, res) => {
+    const now = Date.now();
+    for (const [k, v] of backupDownloadTickets.entries()) {
+      if (v.expiresAt < now) backupDownloadTickets.delete(k);
+    }
+    const format = req.body?.format === 'json' ? 'json' : 'archive';
+    const includeAssets = req.body?.includeAssets !== false;
+    const gzip = req.body?.gzip !== false;
+    const ticket = crypto.randomBytes(20).toString('hex');
+    backupDownloadTickets.set(ticket, {
+      format,
+      includeAssets,
+      gzip,
+      expiresAt: now + 120_000,
+    });
+    return res.json({
+      success: true,
+      ticket,
+      downloadUrl: `/api/admin/backup/stream/${ticket}`,
+    });
+  });
+
+  app.get('/api/admin/backup/stream/:ticket', async (req, res) => {
+    const ticket = String(req.params.ticket || '');
+    if (!/^[a-f0-9]{40}$/.test(ticket)) {
+      return res.status(400).json({ error: 'لینک دانلود پشتیبان نامعتبر است.' });
+    }
+    const meta = backupDownloadTickets.get(ticket);
+    if (!meta || meta.expiresAt < Date.now()) {
+      backupDownloadTickets.delete(ticket);
+      return res.status(410).json({ error: 'لینک دانلود پشتیبان منقضی شده است. لطفاً مجدداً اقدام کنید.' });
+    }
+    backupDownloadTickets.delete(ticket);
+
+    req.setTimeout(600_000);
+    res.setTimeout(600_000);
     try {
-      const backup = db.exportBackup();
-      const filename = `book_translator_backup_${Date.now()}.json`;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      return res.status(200).send(JSON.stringify(backup, null, 2));
+      if (meta.format === 'archive') {
+        streamArchiveBackupToResponse(res, { includeAssets: meta.includeAssets });
+      } else {
+        await streamJsonBackupToResponse(res, { gzip: meta.gzip });
+      }
     } catch (err: any) {
-      console.error('[Admin Backup Export Error]:', err);
-      return res.status(500).json({ error: err?.message || 'خطا در ایجاد فایل پشتیبان پایگاه داده' });
+      console.error('[Admin Backup Stream Error]:', err);
+      if (!res.headersSent) {
+        return res.status(500).json({ error: err?.message || 'خطا در ایجاد فایل پشتیبان' });
+      }
     }
   });
 
-  // Admin Restore / Import Database Backup (Merge or overwrite books, users, pages, settings)
+  // Admin Backup / Export Database (Streaming .tar.gz or Streaming JSON - zero RAM explosion on large DBs)
+  app.get(['/api/admin/backup', '/api/admin/backup/download'], requireStaffOrAdmin, async (req, res) => {
+    req.setTimeout(600_000);
+    res.setTimeout(600_000);
+    try {
+      const format = String(req.query.format || 'archive').toLowerCase();
+      const includeAssets = req.query.includeAssets !== '0' && req.query.includeAssets !== 'false';
+      const useGzip = req.query.gzip === '1' || req.query.gzip === 'true';
+
+      if (format === 'json') {
+        await streamJsonBackupToResponse(res, { gzip: useGzip });
+      } else {
+        streamArchiveBackupToResponse(res, { includeAssets });
+      }
+    } catch (err: any) {
+      console.error('[Admin Backup Export Error]:', err);
+      if (!res.headersSent) {
+        return res.status(500).json({ error: err?.message || 'خطا در ایجاد فایل پشتیبان پایگاه داده' });
+      }
+    }
+  });
+
+  // Admin Storage Stats & Persistent Folder Verification
+  app.get('/api/admin/storage/stats', requireStaffOrAdmin, (_req, res) => {
+    try {
+      return res.json({ success: true, storage: db.getStorageInfo() });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'خطا در بررسی وضعیت حافظه' });
+    }
+  });
+
+  // Admin Database Optimizer: externalizes all legacy inline base64 images out of book JSONs into deduplicated files
+  app.post('/api/admin/database/optimize', requireStaffOrAdmin, (_req, res) => {
+    try {
+      const result = db.optimizeAllBooksOnDisk();
+      const savedMb = (result.bytesSaved / (1024 * 1024)).toFixed(2);
+      return res.json({
+        success: true,
+        ...result,
+        storage: db.getStorageInfo(),
+        message:
+          result.optimizedBooks > 0
+            ? `بهینه‌سازی کامل شد: ${result.optimizedBooks} کتاب فشرده شد و ${result.extractedImages} تصویر به مخزن مجزا منتقل گردید (${savedMb} مگابایت سبک‌تر شد).`
+            : 'تمام کتاب‌ها از قبل بهینه و سبک‌سازی شده‌اند.',
+      });
+    } catch (err: any) {
+      console.error('[Admin DB Optimize Error]:', err);
+      return res.status(500).json({ error: err?.message || 'خطا در بهینه‌سازی پایگاه داده' });
+    }
+  });
+
+  // Chunked Streaming Restore (handles 500MB+ .tar.gz, .json.gz, or .json backups without Nginx 413 limits)
+  app.post('/api/admin/restore/start', requireStaffOrAdmin, (req, res) => {
+    try {
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : 'backup.tar.gz';
+      const { sessionId } = startRestoreSession(fileName);
+      return res.json({ success: true, sessionId });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'خطا در شروع نشست بازیابی' });
+    }
+  });
+
+  app.post('/api/admin/restore/chunk', requireStaffOrAdmin, (req, res) => {
+    try {
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+      const chunkBase64 = typeof req.body?.chunkBase64 === 'string' ? req.body.chunkBase64 : '';
+      const { receivedBytes } = appendRestoreChunk(sessionId, chunkBase64);
+      return res.json({ success: true, receivedBytes });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'خطا در دریافت بخش فایل پشتیبان' });
+    }
+  });
+
+  app.post('/api/admin/restore/finalize', requireStaffOrAdmin, async (req, res) => {
+    req.setTimeout(600_000);
+    res.setTimeout(600_000);
+    try {
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+      const result = await finalizeRestoreSession(sessionId);
+      return res.json(result);
+    } catch (err: any) {
+      console.error('[Admin Chunked Restore Finalize Error]:', err);
+      return res.status(500).json({ error: err?.message || 'خطا در بازیابی نهایی پایگاه داده' });
+    }
+  });
+
+  // Legacy Single-POST Restore (kept for small JSON backups / backward compatibility)
   app.post(['/api/admin/restore', '/api/admin/backup/restore'], requireStaffOrAdmin, (req, res) => {
     try {
       const backupData = req.body;

@@ -243,20 +243,42 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
         aria-hidden="true"
       />
 
-      {/* Watermark Layer (always applied across all pages regardless of book length) */}
-      {design.watermarkText?.trim() && (
-        <div className="print-watermark-layer" aria-hidden="true">
-          <div
-            className="transform -rotate-45 text-5xl sm:text-6xl font-extrabold tracking-widest whitespace-nowrap text-center px-8"
-            style={{
-              color: heading1Color || textColor,
-              opacity: 0.14,
-            }}
-          >
-            {design.watermarkText.trim()}
+      {/* Watermark Layer rendered as inline vector <svg> with baked rgba fill so Chrome ALWAYS prints it with exact Persian fonts even when Background Graphics is OFF */}
+      {design.watermarkText?.trim() && (() => {
+        const rawWm = design.watermarkText.trim();
+        const hex = (heading1Color || textColor || '#334155').replace('#', '');
+        const normHex = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex.padEnd(6, '3');
+        const r = parseInt(normHex.slice(0, 2), 16) || 51;
+        const g = parseInt(normHex.slice(2, 4), 16) || 65;
+        const b = parseInt(normHex.slice(4, 6), 16) || 85;
+        const isLatin = /[A-Za-z]/.test(rawWm) && !/[\u0600-\u06FF]/.test(rawWm);
+        const fontSizeSvg = rawWm.length > 26 ? 34 : rawWm.length > 16 ? 44 : 56;
+        return (
+          <div className="print-watermark-layer" aria-hidden="true">
+            <svg
+              className="print-watermark-img"
+              viewBox="0 0 800 1120"
+              preserveAspectRatio="xMidYMid meet"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              <text
+                x="400"
+                y="560"
+                textAnchor="middle"
+                dominantBaseline="middle"
+                direction={isLatin ? 'ltr' : 'rtl'}
+                transform="rotate(-42 400 560)"
+                fontFamily={`'${fontFamily}', 'Vazirmatn', Tahoma, sans-serif`}
+                fontSize={fontSizeSvg}
+                fontWeight="700"
+                fill={`rgba(${r}, ${g}, ${b}, 0.18)`}
+              >
+                {rawWm}
+              </text>
+            </svg>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Subtle SVG Patterns (only for normal-sized books; skipped on large >80-section books to prevent Chromium print hang) */}
       {!isLargeBook && design.backgroundPattern === 'arabesque' && (

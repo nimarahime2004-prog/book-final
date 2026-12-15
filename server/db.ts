@@ -3,9 +3,18 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 
+import {
+  ACTIVE_DATA_DIR,
+  ASSETS_DIR,
+  IS_EXTERNAL_PERSISTENT,
+  externalizeBookMedia,
+  getStorageStats,
+  isSafeBookId,
+} from './assetStore.ts';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(__dirname, '../data');
+const DATA_DIR = ACTIVE_DATA_DIR;
 const DB_FILE = path.resolve(DATA_DIR, 'database.json');
 const DB_BACKUP_FILE = path.resolve(DATA_DIR, 'database.backup.json');
 const PERSISTENT_KEYS_FILE = path.resolve(DATA_DIR, 'persistent_keys.json');
@@ -13,6 +22,14 @@ const PERSISTENT_USERS_FILE = path.resolve(DATA_DIR, 'persistent_users.json');
 const PERSISTENT_SETTINGS_FILE = path.resolve(DATA_DIR, 'persistent_settings.json');
 const BACKUPS_DIR = path.resolve(DATA_DIR, 'backups');
 const BOOKS_DIR = path.resolve(DATA_DIR, 'books');
+
+function getSafeBookFilePath(id: string): string | null {
+  if (!isSafeBookId(id)) return null;
+  const resolvedBase = path.resolve(BOOKS_DIR);
+  const resolvedTarget = path.resolve(resolvedBase, `${id}.json`);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) return null;
+  return resolvedTarget;
+}
 
 export type UserRole = 'admin' | 'staff' | 'publisher' | 'user';
 
@@ -2083,25 +2100,30 @@ class Database {
   }
 
   public getBookById(id: string): BookRecord | undefined {
+    const bookFilePath = getSafeBookFilePath(id);
+    if (!bookFilePath) return undefined;
+
     let bookMeta = this.data.books.find(b => b.id === id);
-    const bookFilePath = path.resolve(BOOKS_DIR, `${id}.json`);
 
     // Self-healing: if bookMeta is missing from memory, read from disk if available
     if (!bookMeta && fs.existsSync(bookFilePath)) {
       try {
         const raw = fs.readFileSync(bookFilePath, 'utf-8');
         const diskContent = JSON.parse(raw);
-        if (
+        const diskChunks = Array.isArray(diskContent?.chunks) ? diskContent.chunks : [];
+        const hasValidIdentity = Boolean(
           diskContent &&
           diskContent.id === id &&
-          diskContent.title &&
-          diskContent.title !== 'کتاب بدون عنوان' &&
-          diskContent.title !== 'کتاب بازیابی شده'
-        ) {
-          const chunks = Array.isArray(diskContent.chunks) ? diskContent.chunks : [];
-          const totalChunks = diskContent.totalChunks || chunks.length;
-          const completedChunks = diskContent.completedChunks || chunks.filter((c: any) => c.status === 'completed' || Boolean(c.translatedHtml)).length;
-          const totalImagesCount = diskContent.totalImagesCount || chunks.reduce((acc: number, c: any) => acc + (c.imageCount || (c.hasImages ? 1 : 0)), 0);
+          (diskChunks.length > 0 || (diskContent.title && diskContent.title.trim().length > 0))
+        );
+        if (hasValidIdentity) {
+          const totalChunks = diskContent.totalChunks || diskChunks.length;
+          const completedChunks =
+            diskContent.completedChunks ||
+            diskChunks.filter((c: any) => c.status === 'completed' || Boolean(c.translatedHtml)).length;
+          const totalImagesCount =
+            diskContent.totalImagesCount ||
+            diskChunks.reduce((acc: number, c: any) => acc + (c.imageCount || (c.hasImages ? 1 : 0)), 0);
           bookMeta = {
             id,
             userId: diskContent.userId || 'usr_admin_1',
@@ -2121,6 +2143,7 @@ class Database {
             createdAt: diskContent.createdAt || Date.now(),
             updatedAt: diskContent.updatedAt || Date.now(),
             glossary: Array.isArray(diskContent.glossary) ? diskContent.glossary : [],
+            designConfig: diskContent.designConfig,
           };
           this.data.books.unshift(bookMeta);
           this.saveData(this.data);
@@ -2133,6 +2156,7 @@ class Database {
     let chunks = Array.isArray(bookMeta.chunks) ? bookMeta.chunks : [];
     let adminCopy = bookMeta.adminCopy;
     let contextCache = bookMeta.contextCache;
+    let designConfig = (bookMeta as any).designConfig;
 
     if (fs.existsSync(bookFilePath)) {
       try {
@@ -2147,6 +2171,47 @@ class Database {
         if (content.contextCache) {
           contextCache = content.contextCache;
         }
+        if (content.designConfig && !designConfig) {
+          designConfig = content.designConfig;
+        }
+
+        // Lazy automatic migration: if this legacy book JSON still embeds base64 images,
+        // externalize them into ASSETS_DIR and rewrite the slimmed JSON atomically so future opens are instant!
+        if (raw.includes('data:image/')) {
+          const extResult = externalizeBookMedia({
+            ...bookMeta,
+            designConfig,
+            chunks,
+            adminCopy,
+            contextCache,
+          });
+          if (extResult.changed) {
+            chunks = extResult.book.chunks;
+            adminCopy = extResult.book.adminCopy;
+            designConfig = extResult.book.designConfig;
+            try {
+              const slimPayload = JSON.stringify({
+                ...content,
+                designConfig,
+                chunks,
+                adminCopy: adminCopy || null,
+                contextCache: contextCache || null,
+              });
+              const tmpPath = `${bookFilePath}.${process.pid}.tmp`;
+              fs.writeFileSync(tmpPath, slimPayload, 'utf-8');
+              fs.renameSync(tmpPath, bookFilePath);
+              if (designConfig && (bookMeta as any).designConfig?.coverPage?.coverImage?.startsWith('data:image/')) {
+                (bookMeta as any).designConfig = designConfig;
+                this.saveData(this.data);
+              }
+              console.log(
+                `[DB] Auto-optimized book ${id}: externalized ${extResult.extractedCount} images, saved ${(extResult.savedBytes / 1024 / 1024).toFixed(2)} MB`
+              );
+            } catch (writeErr) {
+              console.warn(`[DB] Failed writing auto-optimized book ${id}:`, writeErr);
+            }
+          }
+        }
       } catch (err) {
         console.warn(`[DB] Failed to read book content file for ${id}:`, err);
       }
@@ -2154,6 +2219,7 @@ class Database {
 
     return {
       ...bookMeta,
+      designConfig,
       chunks,
       adminCopy,
       contextCache,
@@ -2162,15 +2228,22 @@ class Database {
 
   public saveBook(book: BookRecord): BookRecord {
     this.ensureDataDirectory();
-    book.updatedAt = Date.now();
+    const bookFilePath = getSafeBookFilePath(book.id);
+    if (!bookFilePath) {
+      throw new Error('شناسه کتاب نامعتبر است.');
+    }
 
-    const incomingChunks = Array.isArray(book.chunks) ? book.chunks : [];
-    const bookFilePath = path.resolve(BOOKS_DIR, `${book.id}.json`);
+    // Automatically externalize any inline base64 images before writing to disk
+    const mediaResult = externalizeBookMedia(book);
+    const normalizedBook = mediaResult.book;
+    normalizedBook.updatedAt = Date.now();
+
+    const incomingChunks = Array.isArray(normalizedBook.chunks) ? normalizedBook.chunks : [];
     let finalChunks = incomingChunks;
-    let finalAdminCopy = book.adminCopy;
-    let finalContextCache = book.contextCache;
+    let finalAdminCopy = normalizedBook.adminCopy;
+    let finalContextCache = normalizedBook.contextCache;
 
-    // Intelligent disk merge: preserve translated chunks if incoming chunks have empty translations
+    // Intelligent O(N) disk merge: preserve translated chunks if incoming chunks have empty translations
     if (fs.existsSync(bookFilePath)) {
       try {
         const raw = fs.readFileSync(bookFilePath, 'utf-8');
@@ -2180,11 +2253,17 @@ class Database {
         if (finalChunks.length === 0) {
           finalChunks = diskChunks;
         } else if (diskChunks.length > 0) {
-          // Merge at the chunk level: never overwrite existing translations with empty strings
+          const byId = new Map<string, BookChunkRecord>();
+          const byCoord = new Map<string, BookChunkRecord>();
+          for (const d of diskChunks) {
+            if (d?.id) byId.set(d.id, d);
+            byCoord.set(`${d.chapterNumber}:${d.chunkNumber}`, d);
+          }
+
           finalChunks = finalChunks.map((inc) => {
-            const diskMatch = diskChunks.find(
-              (d) => d.id === inc.id || (d.chunkNumber === inc.chunkNumber && d.chapterNumber === inc.chapterNumber)
-            );
+            const diskMatch =
+              (inc.id ? byId.get(inc.id) : undefined) ||
+              byCoord.get(`${inc.chapterNumber}:${inc.chunkNumber}`);
             if (diskMatch) {
               const incHasTrans = typeof inc.translatedHtml === 'string' && inc.translatedHtml.trim().length > 0;
               const diskHasTrans = typeof diskMatch.translatedHtml === 'string' && diskMatch.translatedHtml.trim().length > 0;
@@ -2210,23 +2289,23 @@ class Database {
           finalContextCache = parsed.contextCache;
         }
       } catch (err) {
-        console.warn(`[DB] Error merging disk content for book ${book.id}:`, err);
+        console.warn(`[DB] Error merging disk content for book ${normalizedBook.id}:`, err);
       }
     }
 
-    const totalChunks = finalChunks.length > 0 ? finalChunks.length : (book.totalChunks || 0);
+    const totalChunks = finalChunks.length > 0 ? finalChunks.length : (normalizedBook.totalChunks || 0);
     const completedChunks = finalChunks.length > 0
       ? finalChunks.filter(c => c.status === 'completed' || (typeof c.translatedHtml === 'string' && c.translatedHtml.trim().length > 0)).length
-      : (book.completedChunks || 0);
+      : (normalizedBook.completedChunks || 0);
     const progressPercent = totalChunks > 0 ? Math.round((completedChunks / totalChunks) * 100) : 0;
-    const totalImagesCount = book.totalImagesCount !== undefined
-      ? book.totalImagesCount
+    const totalImagesCount = normalizedBook.totalImagesCount !== undefined
+      ? normalizedBook.totalImagesCount
       : (finalChunks.length > 0 ? finalChunks.reduce((acc, c) => acc + (c.imageCount || (c.hasImages ? 1 : 0)), 0) : 0);
 
     // Save heavy content and self-describing book metadata in isolated file
     try {
       const bookPayload = JSON.stringify({
-        ...book,
+        ...normalizedBook,
         totalChunks,
         completedChunks,
         progressPercent,
@@ -2235,25 +2314,26 @@ class Database {
         adminCopy: finalAdminCopy || null,
         contextCache: finalContextCache || null,
       });
-      const tmpPath = `${bookFilePath}.tmp`;
+      const tmpPath = `${bookFilePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmpPath, bookPayload, 'utf-8');
       fs.renameSync(tmpPath, bookFilePath);
     } catch (err) {
-      console.error(`[DB] Error saving individual book file for ${book.id}:`, err);
+      console.error(`[DB] Error saving individual book file for ${normalizedBook.id}:`, err);
     }
 
-    // Save lightweight metadata in main DB
+    // Save lightweight metadata in main DB (never keep chunks or raw base64 coverImage in database.json)
     const bookMeta: BookRecord = {
-      ...book,
+      ...normalizedBook,
       totalChunks,
       completedChunks,
       progressPercent,
       totalImagesCount,
-      chunks: [], // Kept empty in main db.json to guarantee 100% lightweight database!
-      adminCopy: book.adminCopy ? { ...book.adminCopy, chunks: [] } : undefined,
+      chunks: [],
+      adminCopy: normalizedBook.adminCopy ? { ...normalizedBook.adminCopy, chunks: [] } : undefined,
+      contextCache: undefined,
     };
 
-    const idx = this.data.books.findIndex(b => b.id === book.id);
+    const idx = this.data.books.findIndex(b => b.id === normalizedBook.id);
     if (idx !== -1) {
       this.data.books[idx] = bookMeta;
     } else {
@@ -2276,8 +2356,8 @@ class Database {
 
       // Clean up individual book content file
       try {
-        const bookFilePath = path.resolve(BOOKS_DIR, `${bookId}.json`);
-        if (fs.existsSync(bookFilePath)) {
+        const bookFilePath = getSafeBookFilePath(bookId);
+        if (bookFilePath && fs.existsSync(bookFilePath)) {
           fs.unlinkSync(bookFilePath);
         }
       } catch (e) {}
@@ -2575,7 +2655,131 @@ class Database {
     return { success: true, message, coupon, newBalance: user.walletBalance };
   }
 
-  // --- Export Database Backup ---
+  // --- Storage Paths & Optimization Helpers ---
+  public getStorageInfo() {
+    return {
+      ...getStorageStats(),
+      isExternalPersistent: IS_EXTERNAL_PERSISTENT,
+      usersCount: this.data.users.length,
+      booksCount: this.data.books.length,
+    };
+  }
+
+  public getDataDirPath(): string {
+    return DATA_DIR;
+  }
+
+  public getBooksDirPath(): string {
+    return BOOKS_DIR;
+  }
+
+  public getAssetsDirPath(): string {
+    return ASSETS_DIR;
+  }
+
+  public getMetadataBackupPayload() {
+    return {
+      version: '3.0',
+      exportedAt: new Date().toISOString(),
+      stats: {
+        users: this.data.users.length,
+        books: this.data.books.length,
+        jobs: this.data.jobs.length,
+        transactions: this.data.transactions.length,
+        apiKeys: this.data.apiKeys.length,
+        coupons: (this.data.coupons || []).length,
+        customPages: (this.data.customPages || []).length,
+        blogPosts: (this.data.blogPosts || []).length,
+        blogCategories: (this.data.blogCategories || []).length,
+      },
+      data: {
+        users: this.data.users,
+        jobs: this.data.jobs,
+        transactions: this.data.transactions,
+        apiKeys: this.data.apiKeys,
+        settings: this.data.settings,
+        customPages: this.data.customPages || [],
+        blogPosts: this.data.blogPosts || [],
+        blogCategories: this.data.blogCategories || [],
+        coupons: this.data.coupons || [],
+        headerFooterConfig: this.data.headerFooterConfig,
+      },
+    };
+  }
+
+  public optimizeAllBooksOnDisk(): {
+    processedBooks: number;
+    optimizedBooks: number;
+    extractedImages: number;
+    bytesSaved: number;
+  } {
+    let processedBooks = 0;
+    let optimizedBooks = 0;
+    let extractedImages = 0;
+    let bytesSaved = 0;
+
+    if (!fs.existsSync(BOOKS_DIR)) {
+      return { processedBooks, optimizedBooks, extractedImages, bytesSaved };
+    }
+
+    const files = fs.readdirSync(BOOKS_DIR).filter(f => f.endsWith('.json') && !f.endsWith('.tmp'));
+    for (const file of files) {
+      const fullPath = path.join(BOOKS_DIR, file);
+      processedBooks++;
+      try {
+        const raw = fs.readFileSync(fullPath, 'utf-8');
+        if (!raw.includes('data:image/')) continue;
+        const parsed = JSON.parse(raw);
+        const result = externalizeBookMedia(parsed);
+        if (result.changed) {
+          const slim = JSON.stringify(result.book);
+          const tmpPath = `${fullPath}.${process.pid}.tmp`;
+          fs.writeFileSync(tmpPath, slim, 'utf-8');
+          fs.renameSync(tmpPath, fullPath);
+          optimizedBooks++;
+          extractedImages += result.extractedCount;
+          bytesSaved += Math.max(0, Buffer.byteLength(raw, 'utf-8') - Buffer.byteLength(slim, 'utf-8'));
+
+          // Keep in-memory bookMeta coverImage slimmed too
+          const meta = this.data.books.find(b => b.id === result.book.id);
+          if (meta && result.book.designConfig) {
+            (meta as any).designConfig = result.book.designConfig;
+          }
+        }
+      } catch (err) {
+        console.warn(`[DB] Failed optimizing book file ${file}:`, err);
+      }
+    }
+
+    // Also scrub any inline base64 coverImage from database.json book metadata
+    let metaChanged = false;
+    for (const meta of this.data.books) {
+      const cover = (meta as any).designConfig?.coverPage?.coverImage;
+      if (typeof cover === 'string' && cover.startsWith('data:image/')) {
+        const ext = externalizeBookMedia(meta as any);
+        if (ext.changed) {
+          (meta as any).designConfig = ext.book.designConfig;
+          extractedImages += ext.extractedCount;
+          bytesSaved += ext.savedBytes;
+          metaChanged = true;
+        }
+      }
+    }
+
+    if (optimizedBooks > 0 || metaChanged) {
+      this.saveData(this.data);
+    }
+
+    return { processedBooks, optimizedBooks, extractedImages, bytesSaved };
+  }
+
+  public reloadFromDisk(): void {
+    this.data = this.loadData();
+    this.ensureDefaultUsers(this.data);
+    this.saveData(this.data);
+  }
+
+  // --- Export Database Backup (legacy helper, prefer streaming backupManager for large DBs) ---
   public exportBackup() {
     const fullBooks = this.data.books.map(b => this.getBookById(b.id) || b);
     return {
