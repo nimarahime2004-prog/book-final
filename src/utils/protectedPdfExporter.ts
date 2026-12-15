@@ -1506,19 +1506,46 @@ export async function downloadProtectedPdf(
         }
 
         if (stData.status === 'completed') {
-          const dlRes = await fetch(resolveApiUrl(`/api/export/protected-pdf/download/${sessionId}`), {
-            headers: getAuthHeaders(false),
-          });
-          const dlCt = dlRes.headers.get('content-type') || '';
-          if (dlRes.ok && !dlCt.includes('text/html') && !dlCt.includes('application/json')) {
-            const pdfBlob = await dlRes.blob();
-            if (pdfBlob && pdfBlob.size > 100) {
-              triggerBlobDownload(pdfBlob, fileName);
-              downloaded = true;
-              break;
-            }
+          const nativePdfUrl = resolveApiUrl(`/api/export/protected-pdf/download/${sessionId}`);
+          const inlinePdfUrl = resolveApiUrl(`/api/export/protected-pdf/download/${sessionId}?inline=1`);
+
+          const triggerNativePdfDownload = () => {
+            const a = document.createElement('a');
+            a.href = nativePdfUrl;
+            a.download = fileName;
+            a.rel = 'noopener';
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => a.remove(), 3000);
+          };
+
+          if (typeof stData.sizeBytes === 'number' && stData.sizeBytes > 15 * 1024 * 1024) {
+            triggerNativePdfDownload();
+            downloaded = true;
+            break;
           }
-          throw new Error('خطا در دانلود فایل PDF رمزنگاری‌شده از سرور.');
+
+          try {
+            const dlRes = await fetch(inlinePdfUrl, {
+              headers: getAuthHeaders(false),
+            });
+            const dlCt = dlRes.headers.get('content-type') || '';
+            if (dlRes.ok && !dlCt.includes('text/html') && !dlCt.includes('application/json')) {
+              const rawBlob = await dlRes.blob();
+              if (rawBlob && rawBlob.size > 100) {
+                triggerBlobDownload(new Blob([rawBlob], { type: 'application/pdf' }), fileName);
+                downloaded = true;
+                break;
+              }
+            }
+          } catch (dlErr) {
+            console.warn('Inline Protected PDF fetch interrupted, switching to native streaming download:', dlErr);
+          }
+
+          triggerNativePdfDownload();
+          downloaded = true;
+          break;
         }
 
         if (stData.status === 'failed') {

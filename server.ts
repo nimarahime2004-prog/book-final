@@ -118,8 +118,17 @@ const app = express();
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = isProduction && process.env.PORT ? process.env.PORT : 3000;
 
-// Enable Gzip/Brotli compression for all HTTP responses (reduces asset payload by up to 85%)
-app.use(compression());
+// Enable Gzip/Brotli compression for text/JSON/HTML responses (skip binary export/backup streams to avoid Content-Length mismatches)
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.path.startsWith('/api/export/') || req.path.startsWith('/api/admin/backup')) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
 
 // Enable CORS so client browsers connecting from any IP or origin can access /api/*
 app.use((req, res, next) => {

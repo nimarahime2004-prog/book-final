@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { BookProject } from '../types.ts';
 import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../constants/themes.ts';
 import {
@@ -84,16 +84,67 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
   const borderColor = customColors.borderColor || theme?.borderColor || '#e2e8f0';
   const accentColor = customColors.accentColor || theme?.accentColor || '#b45309';
 
+  const [wmFontTick, setWmFontTick] = useState(0);
+
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.style.setProperty('--print-page-bg', pageBgColor);
       document.body.style.setProperty('--print-page-bg', pageBgColor);
+      if (document.fonts && typeof document.fonts.ready?.then === 'function') {
+        document.fonts.ready.then(() => setWmFontTick((t) => t + 1)).catch(() => {});
+      }
       return () => {
         document.documentElement.style.removeProperty('--print-page-bg');
         document.body.style.removeProperty('--print-page-bg');
       };
     }
   }, [pageBgColor]);
+
+  const watermarkPngDataUrl = useMemo(() => {
+    const rawWm = design.watermarkText?.trim();
+    if (!rawWm || typeof document === 'undefined') return '';
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 900;
+      canvas.height = 1200;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+
+      const hex = (heading1Color || textColor || '#334155').replace('#', '');
+      const normHex = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex.padEnd(6, '3');
+      const r = parseInt(normHex.slice(0, 2), 16) || 51;
+      const g = parseInt(normHex.slice(2, 4), 16) || 65;
+      const b = parseInt(normHex.slice(4, 6), 16) || 85;
+      const isLatin = /[A-Za-z]/.test(rawWm) && !/[\u0600-\u06FF]/.test(rawWm);
+      const wmFont = design.fontFamily || 'Vazirmatn';
+      const baseFontSize = rawWm.length > 26 ? 44 : rawWm.length > 16 ? 58 : 78;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((-40 * Math.PI) / 180);
+      ctx.font = `700 ${baseFontSize}px '${wmFont}', 'Vazirmatn', Tahoma, sans-serif`;
+
+      // Auto-fit if text is wide so it NEVER clips at canvas edges
+      const measured = ctx.measureText(rawWm).width;
+      const maxDiagWidth = 760;
+      if (measured > maxDiagWidth && measured > 0) {
+        const fittedSize = Math.max(22, Math.floor(baseFontSize * (maxDiagWidth / measured)));
+        ctx.font = `700 ${fittedSize}px '${wmFont}', 'Vazirmatn', Tahoma, sans-serif`;
+      }
+
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.16)`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.direction = isLatin ? 'ltr' : 'rtl';
+      ctx.fillText(rawWm, 0, 0);
+      ctx.restore();
+
+      return canvas.toDataURL('image/png');
+    } catch {
+      return '';
+    }
+  }, [design.watermarkText, design.fontFamily, heading1Color, textColor, wmFontTick]);
 
   if (!project || (chapters.length === 0 && !coverImageSrc)) {
     return null;
@@ -242,43 +293,16 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
         aria-hidden="true"
       />
 
-      {/* Watermark Layer rendered as inline vector <svg> with <g transform> rotation so Chromium ALWAYS prints it diagonally with exact Persian fonts */}
-      {design.watermarkText?.trim() && (() => {
-        const rawWm = design.watermarkText.trim();
-        const hex = (heading1Color || textColor || '#334155').replace('#', '');
-        const normHex = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex.padEnd(6, '3');
-        const r = parseInt(normHex.slice(0, 2), 16) || 51;
-        const g = parseInt(normHex.slice(2, 4), 16) || 65;
-        const b = parseInt(normHex.slice(4, 6), 16) || 85;
-        const isLatin = /[A-Za-z]/.test(rawWm) && !/[\u0600-\u06FF]/.test(rawWm);
-        const fontSizeSvg = rawWm.length > 26 ? 34 : rawWm.length > 16 ? 46 : 62;
-        return (
-          <div className="print-watermark-layer" aria-hidden="true">
-            <svg
-              className="print-watermark-img"
-              viewBox="0 0 800 1120"
-              preserveAspectRatio="xMidYMid meet"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <g transform="translate(400 560) rotate(-42)">
-                <text
-                  x="0"
-                  y="0"
-                  textAnchor="middle"
-                  dominantBaseline="middle"
-                  direction={isLatin ? 'ltr' : 'rtl'}
-                  fontFamily={`'${fontFamily}', 'Vazirmatn', Tahoma, sans-serif`}
-                  fontSize={fontSizeSvg}
-                  fontWeight="700"
-                  fill={`rgba(${r}, ${g}, ${b}, 0.16)`}
-                >
-                  {rawWm}
-                </text>
-              </g>
-            </svg>
-          </div>
-        );
-      })()}
+      {/* Watermark Layer rendered as pre-rotated transparent PNG <img> so Chromium ALWAYS prints it dead-center inside the page */}
+      {watermarkPngDataUrl && (
+        <div className="print-watermark-layer" aria-hidden="true">
+          <img
+            src={watermarkPngDataUrl}
+            alt=""
+            className="print-watermark-img"
+          />
+        </div>
+      )}
 
       {/* Subtle SVG Patterns (only for normal-sized books; skipped on large >80-section books to prevent Chromium print hang) */}
       {!isLargeBook && design.backgroundPattern === 'arabesque' && (

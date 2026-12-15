@@ -434,6 +434,9 @@ export function handleGetProtectedPdfStatus(req: Request, res: Response) {
 }
 
 export function handleDownloadProtectedPdf(req: Request, res: Response) {
+  req.setTimeout(0);
+  res.setTimeout(0);
+
   const sessionId = validateSessionId(req.params.sessionId);
   if (!sessionId) {
     return res.status(400).json({ error: 'شناسه جلسه نامعتبر است.' });
@@ -446,17 +449,31 @@ export function handleDownloadProtectedPdf(req: Request, res: Response) {
     return res.status(404).json({ error: 'فایل PDF قفل‌شده آماده نشده یا منقضی شده است.' });
   }
 
+  let exactSize = status.sizeBytes || 0;
+  try {
+    exactSize = fs.statSync(finalPdfPath).size;
+  } catch {}
+
+  const isInlineFetch = req.query.inline === '1' || req.query.inline === 'true';
   const safeFileName = (status.fileName || 'book-protected.pdf').replace(/["\r\n]/g, '');
   const encodedFileName = encodeURIComponent(safeFileName);
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader(
-    'Content-Disposition',
-    `attachment; filename="book-protected.pdf"; filename*=UTF-8''${encodedFileName}`
-  );
-  if (status.sizeBytes) {
-    res.setHeader('Content-Length', String(status.sizeBytes));
-  }
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.setHeader('X-PDF-Protected', status.isEncrypted ? 'encrypted-128bit-rasterized' : 'rasterized');
+
+  if (isInlineFetch) {
+    res.setHeader('Content-Type', 'application/octet-stream');
+  } else {
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="book-protected.pdf"; filename*=UTF-8''${encodedFileName}`
+    );
+  }
+  if (exactSize > 0) {
+    res.setHeader('Content-Length', String(exactSize));
+  }
 
   const stream = fs.createReadStream(finalPdfPath);
   stream.on('error', (err) => {
@@ -468,10 +485,10 @@ export function handleDownloadProtectedPdf(req: Request, res: Response) {
     }
   });
   res.on('finish', () => {
-    // Allow brief grace window in case of browser range retry, then clean up
+    // Allow grace window for retries / native fallback before cleanup
     setTimeout(() => {
       fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
-    }, 60_000).unref?.();
+    }, 120_000).unref?.();
   });
   return stream.pipe(res);
 }

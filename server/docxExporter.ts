@@ -1554,6 +1554,9 @@ export function handleGetDocxExportJobStatus(req: express.Request, res: express.
 }
 
 export function handleDownloadDocxExportJob(req: express.Request, res: express.Response) {
+  req.setTimeout(0);
+  res.setTimeout(0);
+
   const jobId = String(req.params.jobId || '');
   if (!DOCX_JOB_ID_REGEX.test(jobId)) {
     return res.status(400).json({ error: 'شناسه عملیات نامعتبر است.' });
@@ -1568,13 +1571,27 @@ export function handleDownloadDocxExportJob(req: express.Request, res: express.R
     return res.status(403).json({ error: 'دسترسی غیرمجاز به دانلود فایل.' });
   }
 
-  const utf8FileName = encodeURIComponent(`${job.cleanTitle || 'book'}.docx`);
-  const safeAsciiName = job.safeAsciiName || 'book-export.docx';
+  let exactSize = job.sizeBytes || 0;
+  try {
+    exactSize = fs.statSync(job.filePath).size;
+  } catch {}
 
-  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-  res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${utf8FileName}`);
-  if (job.sizeBytes) {
-    res.setHeader('Content-Length', String(job.sizeBytes));
+  const isInlineFetch = req.query.inline === '1' || req.query.inline === 'true';
+  const utf8FileName = encodeURIComponent(`${(job.cleanTitle || 'book').replace(/[\r\n"]/g, '')}.docx`);
+  const safeAsciiName = (job.safeAsciiName || 'book-export.docx').replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('X-Accel-Buffering', 'no');
+
+  if (isInlineFetch) {
+    // Prevents browser download-manager extensions (e.g. IDM) from hijacking JS fetch() and causing "Failed to fetch"
+    res.setHeader('Content-Type', 'application/octet-stream');
+  } else {
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${utf8FileName}`);
+  }
+  if (exactSize > 0) {
+    res.setHeader('Content-Length', String(exactSize));
   }
 
   const stream = fs.createReadStream(job.filePath);

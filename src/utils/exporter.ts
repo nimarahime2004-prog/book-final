@@ -1732,20 +1732,59 @@ export async function downloadDocx(project: BookProject, options?: DocxExportOpt
             }
             if (statusData.status === 'completed') {
               options?.onProgress?.(98, 'در حال دریافت فایل نهایی Word...');
-              const dlRes = await fetch(resolveApiUrl(`/api/export/docx/download/${jobId}`), {
-                headers: token ? { Authorization: `Bearer ${token}` } : {},
-              });
-              const dlCt = dlRes.headers.get('content-type') || '';
-              if (dlRes.ok && !dlCt.includes('text/html') && !dlCt.includes('application/json')) {
-                const blob = await dlRes.blob();
-                if (blob && blob.size > 100) {
-                  options?.onProgress?.(100, 'فایل Word با موفقیت دانلود شد.');
-                  triggerBlobDownload(blob);
-                  return true;
-                }
+              const nativeDlUrl = resolveApiUrl(
+                `/api/export/docx/download/${jobId}${token ? `?token=${encodeURIComponent(token)}` : ''}`
+              );
+              const inlineFetchUrl = resolveApiUrl(
+                `/api/export/docx/download/${jobId}?inline=1${token ? `&token=${encodeURIComponent(token)}` : ''}`
+              );
+
+              const triggerNativeStreamingDownload = () => {
+                const a = document.createElement('a');
+                a.href = nativeDlUrl;
+                a.download = `${project.title || project.originalTitle || 'book-translated'}.docx`;
+                a.rel = 'noopener';
+                a.style.display = 'none';
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => a.remove(), 3000);
+              };
+
+              // For very large files (> 12MB), stream natively straight to browser Downloads so RAM/fetch never drops
+              if (typeof statusData.sizeBytes === 'number' && statusData.sizeBytes > 12 * 1024 * 1024) {
+                triggerNativeStreamingDownload();
+                options?.onProgress?.(100, 'دانلود فایل Word در مرورگر آغاز شد.');
+                return true;
               }
-              fallbackToDirect = true;
-              break;
+
+              try {
+                const dlRes = await fetch(inlineFetchUrl, {
+                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                });
+                const dlCt = dlRes.headers.get('content-type') || '';
+                if (dlRes.ok && !dlCt.includes('text/html') && !dlCt.includes('application/json')) {
+                  const blob = await dlRes.blob();
+                  if (blob && blob.size > 100) {
+                    const typedBlob = new Blob([blob], {
+                      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    });
+                    options?.onProgress?.(100, 'فایل Word با موفقیت دانلود شد.');
+                    triggerBlobDownload(typedBlob);
+                    return true;
+                  }
+                }
+              } catch (dlErr) {
+                // If fetch() was intercepted by IDM or reset by proxy ("Failed to fetch"), stream natively via <a>!
+                console.warn('Inline DOCX fetch interrupted, switching to native streaming download:', dlErr);
+                triggerNativeStreamingDownload();
+                options?.onProgress?.(100, 'دانلود فایل Word در مرورگر آغاز شد.');
+                return true;
+              }
+
+              // Fallback to native streaming download when file is already confirmed ready on disk
+              triggerNativeStreamingDownload();
+              options?.onProgress?.(100, 'دانلود فایل Word در مرورگر آغاز شد.');
+              return true;
             }
             if (statusData.status === 'failed') {
               throw new Error(statusData.error || statusData.message || 'خطا در تولید فایل Word در سرور.');
