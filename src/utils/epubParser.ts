@@ -1,5 +1,23 @@
 import JSZip from 'jszip';
 import { BookChunk } from '../types.ts';
+import {
+  isStandardBookImageDimensions,
+  findRepeatedLogoImageSrcs,
+  removeDisallowedImagesFromHtml,
+} from './bookContentRules.ts';
+
+async function isValidBookImageDataUrl(dataUrl: string, byteLength: number): Promise<boolean> {
+  if (!dataUrl || byteLength < 1500) return false;
+  if (typeof Image === 'undefined') return byteLength >= 2500;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      resolve(isStandardBookImageDimensions(img.naturalWidth, img.naturalHeight));
+    };
+    img.onerror = () => resolve(false);
+    img.src = dataUrl;
+  });
+}
 
 export interface ParsedEpubResult {
   title: string;
@@ -75,7 +93,7 @@ function parseChapterHtml(
           htmlImg.setAttribute('src', dataUrl);
           htmlImg.setAttribute(
             'class',
-            'book-embedded-image rounded-xl shadow-md my-4 max-w-full mx-auto block border border-slate-300'
+            'book-embedded-image my-4 max-w-full mx-auto block'
           );
           htmlImg.setAttribute('alt', 'تصویر کتاب');
           img.parentNode.replaceChild(htmlImg, img);
@@ -83,7 +101,7 @@ function parseChapterHtml(
           img.setAttribute('src', dataUrl);
           img.setAttribute(
             'class',
-            'book-embedded-image rounded-xl shadow-md my-4 max-w-full mx-auto block border border-slate-300'
+            'book-embedded-image my-4 max-w-full mx-auto block'
           );
           img.removeAttribute('xlink:href');
         }
@@ -105,7 +123,7 @@ function parseChapterHtml(
           if (src && src.startsWith('data:image') && !processedSrcs.has(src)) {
             processedSrcs.add(src);
             htmlBlocks.push(
-              `<div class="book-illustration-wrap my-4 text-center"><img src="${src}" class="book-embedded-image rounded-xl shadow-md my-3 max-w-full mx-auto block border border-slate-300" alt="تصویر کتاب" /></div>`
+              `<div class="book-illustration-wrap my-4 text-center"><img src="${src}" class="book-embedded-image my-3 max-w-full mx-auto block" alt="تصویر کتاب" /></div>`
             );
           }
           return;
@@ -120,7 +138,7 @@ function parseChapterHtml(
           if (src && src.startsWith('data:image') && !processedSrcs.has(src)) {
             processedSrcs.add(src);
             htmlBlocks.push(
-              `<div class="book-illustration-wrap my-4 text-center"><img src="${src}" class="book-embedded-image rounded-xl shadow-md my-3 max-w-full mx-auto block border border-slate-300" alt="تصویر کتاب" /></div>`
+              `<div class="book-illustration-wrap my-4 text-center"><img src="${src}" class="book-embedded-image my-3 max-w-full mx-auto block" alt="تصویر کتاب" /></div>`
             );
           }
         });
@@ -272,8 +290,11 @@ export async function parseEpubFile(
       const imgFile = zip.file(item.resolvedZipPath);
       if (imgFile) {
         try {
+          const rawBytes = await imgFile.async('uint8array');
+          if (!rawBytes || rawBytes.byteLength < 1500) continue;
           const base64 = await imgFile.async('base64');
           const dataUrl = `data:${item.mediaType};base64,${base64}`;
+          if (!(await isValidBookImageDataUrl(dataUrl, rawBytes.byteLength))) continue;
           imageMap.set(item.resolvedZipPath, dataUrl);
           // Also set by bare filename for loose matching
           const baseName = item.resolvedZipPath.split('/').pop() || '';
@@ -377,6 +398,24 @@ export async function parseEpubFile(
 
   if (chunks.length === 0) {
     throw new Error('هیچ متنی از فایل EPUB قابل استخراج نبود. ممکن است فایل محافظت‌شده (DRM) باشد.');
+  }
+
+  if (chunks.length >= 3) {
+    const repeatedLogos = findRepeatedLogoImageSrcs(
+      chunks.map((c) => c.englishText || ''),
+      3
+    );
+    if (repeatedLogos.size > 0) {
+      for (const ch of chunks) {
+        if (ch.englishText && ch.englishText.includes('<img')) {
+          ch.englishText = removeDisallowedImagesFromHtml(ch.englishText, repeatedLogos);
+          const matches = ch.englishText.match(/<img[^>]*>/gi) || [];
+          ch.imageCount = matches.length;
+          ch.hasImages = matches.length > 0;
+        }
+      }
+      totalImagesCount = chunks.reduce((acc, c) => acc + (c.imageCount || 0), 0);
+    }
   }
 
   return {

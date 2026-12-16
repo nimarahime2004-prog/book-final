@@ -6,6 +6,16 @@ import type {
 import { BookProject, BookChunk, BookDesignConfig } from '../types.ts';
 import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../constants/themes.ts';
 import { resolveApiUrl } from './aiClient.ts';
+import {
+  cleanEmbeddedImageWrappers,
+  stripDottedTocUnderlines,
+  findRepeatedLogoImageSrcs,
+  removeDisallowedImagesFromHtml,
+  isReferenceOrBibliographyChunk,
+  resolveSideMarginMm,
+} from './bookContentRules.ts';
+
+export { isReferenceOrBibliographyChunk };
 
 /**
  * Clean chapter titles by removing artificial chunk suffixes like:
@@ -51,10 +61,10 @@ export function formatToDistinctParagraphs(html: string): string {
 
         if (rawItems.length > 1) {
           itemsHtml = rawItems
-            .map((item: string) => `<p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">${item}</p>`)
+            .map((item: string) => `<p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">${item}</p>`)
             .join('\n');
         } else if (innerContent.trim()) {
-          itemsHtml = `<p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">${innerContent.trim()}</p>`;
+          itemsHtml = `<p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">${innerContent.trim()}</p>`;
         }
         return `<h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>\n${itemsHtml}`;
       });
@@ -72,7 +82,7 @@ export function formatToDistinctParagraphs(html: string): string {
           const lines = p.split('\n').map(l => l.trim()).filter(Boolean);
           if (lines.length >= 2 && lines.every(l => l.length < 85)) {
             return lines
-              .map(l => `<p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">${l}</p>`)
+              .map(l => `<p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">${l}</p>`)
               .join('\n');
           }
           const textWithBreaks = p.replace(/\n/g, '<br/>');
@@ -95,7 +105,7 @@ export function formatToDistinctParagraphs(html: string): string {
           return parts
             .map((part: string) => {
               if (allShort) {
-                return `<p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">${part}</p>`;
+                return `<p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">${part}</p>`;
               }
               return `<p${attrs || ' style="line-height: 2.2; font-size: 12.5pt; text-align: justify; margin-bottom: 24px;"'}>${part}</p>`;
             })
@@ -151,50 +161,41 @@ export function stripBookUrls(html: string): string {
 }
 
 /**
- * Detects whether a book chunk represents a Reference, Bibliography, or Sources section
- * (typically located at the end of the book).
- */
-export function isReferenceOrBibliographyChunk(chunk: { chapterTitle?: string; englishText?: string; translatedHtml?: string }): boolean {
-  if (!chunk) return false;
-  const title = (chunk.chapterTitle ? String(chunk.chapterTitle) : '').toLowerCase();
-  const keywords = [
-    'references',
-    'bibliography',
-    'works cited',
-    'sources',
-    'further reading',
-    'notes and references',
-    'منابع',
-    'مآخذ',
-    'منابع و مآخذ',
-    'فهرست منابع',
-    'پی‌نوشت‌ها',
-    'پی‌نوشت',
-    'پاورقی‌ها',
-    'یادداشت‌های پایانی',
-    'یادداشت‌ها',
-    'مراجع',
-  ];
-  if (keywords.some(kw => title.includes(kw))) return true;
-
-  // If text or html starts with references or bibliography
-  const snippet = ((chunk.translatedHtml || chunk.englishText || '').slice(0, 200)).toLowerCase();
-  return keywords.some(kw => snippet.includes(kw));
-}
-
-/**
  * Formats footnotes, endnotes, and references into distinct, publication-grade styling.
- * Applies separator lines, smaller readable font, and distinct numbering badges.
+ * In `compactMode` (for end-of-book References / Bibliography / Notes sections), formats entries
+ * densely so hundreds of citations take compact space instead of inflating into 50+ pages.
  */
-export function formatFootnotesAndReferences(html: string): string {
+export function formatFootnotesAndReferences(html: string, options?: { compactMode?: boolean }): string {
   if (!html || typeof html !== 'string') return '';
   try {
     let formatted = html;
 
-    // Enhance footnotes or notes paragraphs
-    // E.g. <p>[1] ...</p> or <p>[۱] ...</p> or <p>پاورقی: ...</p> or <p>1. ...</p>
+    if (options?.compactMode) {
+      // Collapse any previously rendered bloated .book-footnote boxes inside references into compact entries
+      formatted = formatted.replace(
+        /<div\b[^>]*class=["'][^"']*book-footnote[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi,
+        (_m, inner: string) => `<p class="book-ref-entry">${inner.trim()}</p>`
+      );
+
+      // Strip inflated spacing / oversized font styles from reference paragraphs
+      formatted = formatted.replace(/<p([^>]*)>/gi, (_m, attrs: string) => {
+        const cleaned = attrs
+          .replace(/(?:margin-bottom|margin-top|padding-bottom|padding-top|line-height|font-size)\s*:\s*[^;"]*;?/gi, '');
+        return `<p${cleaned}>`;
+      });
+
+      formatted = formatted.replace(
+        /<p([^>]*)>\s*(\[[0-9۰-۹IVXLCDMivxlcdm]+\]|\([0-9۰-۹IVXLCDMivxlcdm]+\)|(?:پانویس|پاورقی|پی‌نوشت|یادداشت)\s*[:：]|[0-9۰-۹]+\s*[-–.)]\s+)([\s\S]*?)<\/p>/gi,
+        (_match, _attrs, num, content) => {
+          return `<p class="book-ref-entry"><span class="book-ref-num">${num}</span> ${content}</p>`;
+        }
+      );
+      return formatted;
+    }
+
+    // Standard in-body footnote box styling
     formatted = formatted.replace(
-      /<p([^>]*)>\s*(\[[0-9۰-۹IVXLCDMivxlcdm]+\]|\([0-9۰-۹IVXLCDMivxlcdm]+\)|(?:پانویس|پاورقی|پی‌نوشت|یادداشت)\s*[:：]|\b[0-9۰-۹]+\s*[-–.]\s*)([\s\S]*?)<\/p>/gi,
+      /<p([^>]*)>\s*(\[[0-9۰-۹IVXLCDMivxlcdm]+\]|\([0-9۰-۹IVXLCDMivxlcdm]+\)|(?:پانویس|پاورقی|پی‌نوشت|یادداشت)\s*[:：]|[0-9۰-۹]+\s*[-–.)]\s+)([\s\S]*?)<\/p>/gi,
       (_match, _attrs, num, content) => {
         return `<div class="book-footnote"><span class="book-footnote-badge">${num}</span> <span class="book-footnote-text">${content}</span></div>`;
       }
@@ -208,13 +209,17 @@ export function formatFootnotesAndReferences(html: string): string {
 
 /**
  * Removes any artificial chunk headers injected by AI models into HTML, strips raw URLs,
- * and formats footnotes for elegant book typography.
+ * strips dotted TOC underlines and dark pill image wrappers, and formats footnotes or compact references.
  */
-export function sanitizeTranslatedHtml(html: string, sharedSeenImgSrcs?: Set<string>): string {
+export function sanitizeTranslatedHtml(
+  html: string,
+  sharedSeenImgSrcs?: Set<string>,
+  options?: { compactReferences?: boolean; blockedImgSrcs?: Set<string> }
+): string {
   if (!html || typeof html !== 'string') return '';
   try {
-    // Strip ugly raw URLs and hyperlinks from book text
-    let sanitized = stripBookUrls(html);
+    // Strip ugly raw URLs, dark-card image wrappers, and dotted TOC underlines
+    let sanitized = stripDottedTocUnderlines(cleanEmbeddedImageWrappers(stripBookUrls(html)));
 
     sanitized = sanitized
       .replace(/<span[^>]*style=["'][^"']*#(?:9b2c2c|c53030|e53e3e)[^"']*["'][^>]*>([^<]*)<\/span>/gi, '$1')
@@ -231,7 +236,11 @@ export function sanitizeTranslatedHtml(html: string, sharedSeenImgSrcs?: Set<str
       .replace(/(?:<p[^>]*>)?\s*(?:Please provide the text|If you provide the text|Waiting for the text)[^<]{0,300}(?:<\/p>)?/gi, '')
       .trim();
 
-    // Fast & safe deduplication (exact full src comparison so distinct images sharing headers are never dropped)
+    if (options?.blockedImgSrcs && options.blockedImgSrcs.size > 0 && sanitized.includes('<img')) {
+      sanitized = removeDisallowedImagesFromHtml(sanitized, options.blockedImgSrcs);
+    }
+
+    // Fast & safe per-chunk image deduplication
     if (sanitized.includes('<img')) {
       const seenSrcs = sharedSeenImgSrcs || new Set<string>();
       sanitized = sanitized.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (match, src) => {
@@ -245,11 +254,11 @@ export function sanitizeTranslatedHtml(html: string, sharedSeenImgSrcs?: Set<str
       // Clean up empty figure or wrapper divs leftover after image removal
       sanitized = sanitized
         .replace(/<figure[^>]*>\s*<\/figure>/gi, '')
-        .replace(/<div class="[^"]*book-illustration-wrap[^"]*">\s*<\/div>/gi, '');
+        .replace(/<div[^>]*class=["'][^"']*book-illustration-wrap[^"']*["'][^>]*>\s*<\/div>/gi, '');
     }
 
-    // Format footnotes and references into distinct publication styling
-    sanitized = formatFootnotesAndReferences(sanitized);
+    // Format footnotes and references (compact mode for reference/bibliography sections)
+    sanitized = formatFootnotesAndReferences(sanitized, { compactMode: options?.compactReferences });
 
     // Strip conflicting inline text-align on <p> tags so book alignment (justify / right) always applies cleanly
     sanitized = sanitized.replace(/<p\b([^>]*)>/gi, (_m, attrs: string) => {
@@ -483,7 +492,7 @@ export function plainTextToHtml(plainText: string, originalHtml?: string): strin
       const tocHeading = subLines[0].replace(/^#+\s*/, '').trim();
       htmlParts.push(`<h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">${tocHeading}</h1>`);
       for (let s = 1; s < subLines.length; s++) {
-        htmlParts.push(`<p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">${subLines[s]}</p>`);
+        htmlParts.push(`<p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">${subLines[s]}</p>`);
       }
     } else {
       const subLines = block.split('\n').map(l => l.trim()).filter(Boolean);
@@ -497,7 +506,7 @@ export function plainTextToHtml(plainText: string, originalHtml?: string): strin
           } else if (line.startsWith('### ')) {
             htmlParts.push(`<h3 style="color: #2c5282; font-size: 14pt; margin-top: 18px; margin-bottom: 10px;">${line.replace(/^###\s*/, '')}</h3>`);
           } else {
-            htmlParts.push(`<p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">${line}</p>`);
+            htmlParts.push(`<p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">${line}</p>`);
           }
         }
       } else {
@@ -545,7 +554,8 @@ export interface GroupedChapter {
   chapterKey: string;
   title: string;
   htmlContent: string;
-  sections?: Array<{ id: string; html: string }>;
+  isReferenceSection?: boolean;
+  sections?: Array<{ id: string; html: string; isReferenceSection?: boolean }>;
 }
 
 export function getDocxPageDimensions(trimSize?: string): {
@@ -681,41 +691,61 @@ export function groupChunksIntoChapters(
   );
   if (validChunks.length === 0) return [];
 
+  // Detect repeated publisher logos / tiny repeated icons across >= 3 chunks
+  const repeatedLogos =
+    validChunks.length >= 3
+      ? findRepeatedLogoImageSrcs(
+          validChunks.map((c) => c.translatedHtml || c.englishText || ''),
+          3
+        )
+      : undefined;
+
   // Check if chunks are primarily page-based (imported from PDF pages like "صفحه 1", "صفحه 2")
   const pageChunkCount = validChunks.filter(c => /^(صفحه|page)\s*\d+/i.test(c.chapterTitle?.trim() || '')).length;
   const isPageBased = pageChunkCount >= Math.min(2, validChunks.length);
 
   const chapters: GroupedChapter[] = [];
   let currentChapter: GroupedChapter | null = null;
+  let inTrailingRefFlow = false;
 
   for (let i = 0; i < validChunks.length; i++) {
     const chunk = validChunks[i];
     const rawTitle = chunk.chapterTitle || 'فصل کتاب';
     const cleanedTitle = cleanChapterTitle(rawTitle);
+    const isRefChunk = isReferenceOrBibliographyChunk(chunk) || (inTrailingRefFlow && i > validChunks.length * 0.65);
+    if (isRefChunk && i > validChunks.length * 0.65) {
+      inTrailingRefFlow = true;
+    }
+
     const recoveredHtml = recoverMissingChunkImages(chunk.englishText, chunk.translatedHtml || '');
-    const sanitizedChunkHtml = sanitizeTranslatedHtml(recoveredHtml, new Set<string>());
+    const sanitizedChunkHtml = sanitizeTranslatedHtml(recoveredHtml, new Set<string>(), {
+      compactReferences: isRefChunk,
+      blockedImgSrcs: repeatedLogos,
+    });
     if (!sanitizedChunkHtml) continue;
 
     const isThisChunkPage = /^(صفحه|page)\s*\d+/i.test(cleanedTitle);
 
     const chapterKey = isPageBased
-      ? (isThisChunkPage ? 'continuous_book_stream' : cleanedTitle)
+      ? (isThisChunkPage ? (isRefChunk ? 'continuous_book_references' : 'continuous_book_stream') : cleanedTitle)
       : (chunk.chapterNumber ? `ch_${chunk.chapterNumber}` : cleanedTitle);
 
     const chapterTitle = (isPageBased && isThisChunkPage) ? '' : cleanedTitle;
-    const sectionItem = { id: chunk.id || `sec_${i}`, html: sanitizedChunkHtml };
+    const sectionItem = { id: chunk.id || `sec_${i}`, html: sanitizedChunkHtml, isReferenceSection: isRefChunk };
 
     if (!currentChapter || currentChapter.chapterKey !== chapterKey) {
       currentChapter = {
         chapterKey,
         title: chapterTitle,
         htmlContent: sanitizedChunkHtml,
+        isReferenceSection: isRefChunk,
         sections: [sectionItem],
       };
       chapters.push(currentChapter);
     } else {
       currentChapter.sections!.push(sectionItem);
       currentChapter.htmlContent += `\n${sanitizedChunkHtml}`;
+      if (isRefChunk) currentChapter.isReferenceSection = true;
     }
   }
 
@@ -752,11 +782,20 @@ export async function prepareChaptersForPrintAsync(
   );
   if (validChunks.length === 0) return [];
 
+  const repeatedLogos =
+    validChunks.length >= 3
+      ? findRepeatedLogoImageSrcs(
+          validChunks.map((c) => c.translatedHtml || c.englishText || ''),
+          3
+        )
+      : undefined;
+
   const pageChunkCount = validChunks.filter(c => /^(صفحه|page)\s*\d+/i.test(c.chapterTitle?.trim() || '')).length;
   const isPageBased = pageChunkCount >= Math.min(2, validChunks.length);
 
   const chapters: GroupedChapter[] = [];
   let currentChapter: GroupedChapter | null = null;
+  let inTrailingRefFlow = false;
 
   for (let i = 0; i < validChunks.length; i++) {
     if (i > 0 && i % 15 === 0) {
@@ -767,28 +806,38 @@ export async function prepareChaptersForPrintAsync(
     const chunk = validChunks[i];
     const rawTitle = chunk.chapterTitle || 'فصل کتاب';
     const cleanedTitle = cleanChapterTitle(rawTitle);
+    const isRefChunk = isReferenceOrBibliographyChunk(chunk) || (inTrailingRefFlow && i > validChunks.length * 0.65);
+    if (isRefChunk && i > validChunks.length * 0.65) {
+      inTrailingRefFlow = true;
+    }
+
     const recoveredHtml = recoverMissingChunkImages(chunk.englishText, chunk.translatedHtml || '');
-    const sanitizedChunkHtml = sanitizeTranslatedHtml(recoveredHtml, new Set<string>());
+    const sanitizedChunkHtml = sanitizeTranslatedHtml(recoveredHtml, new Set<string>(), {
+      compactReferences: isRefChunk,
+      blockedImgSrcs: repeatedLogos,
+    });
     if (!sanitizedChunkHtml) continue;
 
     const isThisChunkPage = /^(صفحه|page)\s*\d+/i.test(cleanedTitle);
     const chapterKey = isPageBased
-      ? (isThisChunkPage ? 'continuous_book_stream' : cleanedTitle)
+      ? (isThisChunkPage ? (isRefChunk ? 'continuous_book_references' : 'continuous_book_stream') : cleanedTitle)
       : (chunk.chapterNumber ? `ch_${chunk.chapterNumber}` : cleanedTitle);
 
     const chapterTitle = (isPageBased && isThisChunkPage) ? '' : cleanedTitle;
-    const sectionItem = { id: chunk.id || `sec_${i}`, html: sanitizedChunkHtml };
+    const sectionItem = { id: chunk.id || `sec_${i}`, html: sanitizedChunkHtml, isReferenceSection: isRefChunk };
 
     if (!currentChapter || currentChapter.chapterKey !== chapterKey) {
       currentChapter = {
         chapterKey,
         title: chapterTitle,
         htmlContent: '', // Kept empty during print to avoid duplicating mega-MB strings in memory
+        isReferenceSection: isRefChunk,
         sections: [sectionItem],
       };
       chapters.push(currentChapter);
     } else {
       currentChapter.sections!.push(sectionItem);
+      if (isRefChunk) currentChapter.isReferenceSection = true;
     }
   }
 
@@ -1468,6 +1517,9 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
   const themeKey = (design.themeId || 'spiritual') as keyof typeof BOOK_THEMES;
   const theme = BOOK_THEMES[themeKey] || BOOK_THEMES.spiritual;
 
+  const sideMarginTwips = Math.round(resolveSideMarginMm(design.customSideMarginMm, design.pageMargin) * 56.7);
+  const topBottomTwips = design.topMargin === 'compact' ? 720 : design.topMargin === 'generous' ? 1250 : design.topMargin === 'extra_generous' ? 1580 : 960;
+
   return new Document({
     styles: {
       default: {
@@ -1496,10 +1548,10 @@ export async function buildClientDocxDocument(project: BookProject): Promise<Doc
           page: {
             size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
             margin: {
-              top: 1440,
-              bottom: 1440,
-              left: 1440,
-              right: 1440,
+              top: topBottomTwips,
+              bottom: topBottomTwips,
+              left: sideMarginTwips,
+              right: sideMarginTwips,
             },
           },
         },

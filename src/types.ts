@@ -520,6 +520,7 @@ export interface BookDesignConfig {
   backgroundPattern: BackgroundPatternId;
   watermarkText?: string;
   pageMargin?: 'compact' | 'normal' | 'generous';
+  customSideMarginMm?: number; // فاصله دستی متن از لبه راست و چپ کاغذ بر حسب میلی‌متر (3 تا 25)
   topMargin?: 'compact' | 'normal' | 'generous' | 'extra_generous'; // فاصله از بالای صفحه (تنظیم فاصله متن از هدر و لبه کاغذ)
   trimSize?: BookTrimSize;
   customColors?: CustomColorPalette;

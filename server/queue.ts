@@ -38,7 +38,7 @@ Translation Principles:
      * The main header (e.g. "Contents" or "Table of Contents") MUST be formatted as:
        <h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>
      * EVERY chapter title, section title, or listed item MUST be placed on its own separate line wrapped in a distinct element:
-       <p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">[عنوان فصل]</p>
+       <p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">[عنوان فصل]</p>
        or <h2 style="color: #2b6cb0; font-size: 17pt; margin-top: 22px; margin-bottom: 10px;">[عنوان سرتیتر]</h2>
      * If the source text ends a line or paragraph for each heading, you MUST preserve that 1-to-1 line separation in Persian.
 8. Strict Paragraph Segmentation & Line Breaks:
@@ -1043,7 +1043,7 @@ export class QueueManager {
       (rawLines.length >= 3 && rawLines.every(l => l.length < 80) && rawLines.length / (cleanEnglish.split(/\s+/).length || 1) > 0.15);
 
     const tocDirective = isTableOfContents
-      ? `\n[TABLE OF CONTENTS & HEADINGS DIRECTIVE]\nThis chunk consists of a Table of Contents (فهرست مطالب) or a list of chapter headings/short lines. Every single line MUST be placed on its own separate line wrapped in a distinct element: <p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">[عنوان فصل]</p>. Translate "Contents" or "Table of Contents" as <h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>. STRICTLY DO NOT merge these entries into a single paragraph or running sentence!\n`
+      ? `\n[TABLE OF CONTENTS & HEADINGS DIRECTIVE]\nThis chunk consists of a Table of Contents (فهرست مطالب) or a list of chapter headings/short lines. Every single line MUST be placed on its own separate line wrapped in a distinct element: <p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">[عنوان فصل]</p>. Translate "Contents" or "Table of Contents" as <h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>. STRICTLY DO NOT merge these entries into a single paragraph or running sentence! Do NOT add dotted or dashed underlines under entries.\n`
       : '';
 
     const userPrompt = `[CONFIGURATION]

@@ -47,6 +47,7 @@ import {
   groupChunksIntoChapters,
   extractLeadingCoverImageFromChapters,
 } from '../utils/exporter.ts';
+import { resolveSideMarginMm } from '../utils/bookContentRules.ts';
 import { downloadProtectedPdf, type ProtectedPdfProgress } from '../utils/protectedPdfExporter.ts';
 
 interface ExportDesignModalProps {
@@ -129,6 +130,9 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
   const [backgroundPattern, setBackgroundPattern] = useState<BackgroundPatternId>(initialConfig.backgroundPattern || 'none');
   const [watermarkText, setWatermarkText] = useState(initialConfig.watermarkText || '');
   const [pageMargin, setPageMargin] = useState<'compact' | 'normal' | 'generous'>(initialConfig.pageMargin || 'normal');
+  const [customSideMarginMm, setCustomSideMarginMm] = useState<number>(() =>
+    resolveSideMarginMm(initialConfig.customSideMarginMm, initialConfig.pageMargin)
+  );
   const [topMargin, setTopMargin] = useState<BookDesignConfig['topMargin']>(initialConfig.topMargin || 'normal');
   const [trimSize, setTrimSize] = useState<'ruqai' | 'vaziri' | 'rahli' | 'pocket'>(initialConfig.trimSize || 'ruqai');
   const [textAlignment, setTextAlignment] = useState<'right' | 'both'>(initialConfig.textAlignment || 'both');
@@ -288,6 +292,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
     backgroundPattern,
     watermarkText,
     pageMargin,
+    customSideMarginMm,
     topMargin,
     trimSize,
     textAlignment,
@@ -2100,20 +2105,23 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
                   <div>
                     <label className="block font-bold text-white flex items-center gap-1.5 mb-1.5">
                       <Sliders className="w-3.5 h-3.5 text-blue-400" />
-                      <span>فاصله حاشیه صفحه از لبه کاغذ (Margins):</span>
+                      <span>فاصله متن از لبه‌های چپ و راست برگه (Side Margins):</span>
                     </label>
                     <div className="grid grid-cols-3 gap-2.5">
                       {[
-                        { id: 'compact', name: 'فشرده و اقتصادی', desc: 'حداکثر متن در هر صفحه' },
-                        { id: 'normal', name: 'استاندارد کتابی (پیشنهادی)', desc: 'تعادل بین زیبایی و مصرف کاغذ' },
-                        { id: 'generous', name: 'لوکس و عریض', desc: 'حاشیه باز برای کتب نفیس' },
+                        { id: 'compact', mm: 4, name: 'کم و جمع‌وجور (۴ میلی‌متر)', desc: 'حاشیه کناری باریک، متن عریض‌تر' },
+                        { id: 'normal', mm: 7, name: 'استاندارد کتابی (۷ میلی‌متر)', desc: 'متعادل و شیک (پیشنهادی)' },
+                        { id: 'generous', mm: 14, name: 'عریض و باز (۱۴ میلی‌متر)', desc: 'حاشیه بیشتر از طرفین کاغذ' },
                       ].map(m => (
                         <button
                           key={m.id}
                           type="button"
-                          onClick={() => setPageMargin(m.id as any)}
+                          onClick={() => {
+                            setPageMargin(m.id as any);
+                            setCustomSideMarginMm(m.mm);
+                          }}
                           className={`p-2.5 rounded-xl border text-right transition ${
-                            pageMargin === m.id
+                            pageMargin === m.id && Math.abs(customSideMarginMm - m.mm) < 0.26
                               ? 'bg-slate-800 border-blue-500 text-blue-300 font-bold'
                               : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
                           }`}
@@ -2122,6 +2130,58 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
                           <div className="text-[10px] text-slate-400 font-normal mt-0.5">{m.desc}</div>
                         </button>
                       ))}
+                    </div>
+
+                    {/* Manual horizontal margin adjustment */}
+                    <div className="mt-3 p-3 rounded-xl bg-slate-900/90 border border-slate-700/80 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="custom-side-margin-input"
+                          className="text-[11px] font-bold text-slate-200 flex items-center gap-1.5"
+                        >
+                          <span>تنظیم دستی فاصله از کنار برگه (چپ و راست):</span>
+                        </label>
+                        <span className="text-[11px] font-mono font-bold text-blue-300 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20">
+                          {customSideMarginMm} mm
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="range"
+                          min={3}
+                          max={25}
+                          step={0.5}
+                          value={customSideMarginMm}
+                          aria-label="تنظیم دستی حاشیه کناری با اسلایدر"
+                          onChange={e => {
+                            const next = resolveSideMarginMm(parseFloat(e.target.value), pageMargin);
+                            setCustomSideMarginMm(next);
+                          }}
+                          className="flex-1 accent-blue-500 cursor-pointer"
+                        />
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <input
+                            id="custom-side-margin-input"
+                            type="number"
+                            min={3}
+                            max={25}
+                            step={0.5}
+                            value={customSideMarginMm}
+                            aria-label="مقدار عددی حاشیه کناری به میلی‌متر"
+                            onChange={e => {
+                              const raw = parseFloat(e.target.value);
+                              if (!Number.isNaN(raw)) {
+                                setCustomSideMarginMm(resolveSideMarginMm(raw, pageMargin));
+                              }
+                            }}
+                            className="w-16 px-2 py-1 rounded-lg bg-slate-850 border border-slate-600 text-white text-center font-mono text-xs outline-none focus:border-blue-500"
+                          />
+                          <span className="text-[10px] text-slate-400">mm</span>
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-400 leading-relaxed">
+                        💡 می‌توانید دقیقاً از ۳ تا ۲۵ میلی‌متر تعیین کنید (عدد کمتر = فاصله کمتر متن از لبه‌های برگه در PDF عادی، PDF قفل‌شده و Word).
+                      </p>
                     </div>
                   </div>
 
@@ -2632,7 +2692,7 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
               className={`flex-1 rounded-2xl shadow-2xl flex flex-col justify-between transition-all duration-300 select-none overflow-hidden min-h-[460px] relative ${
                 previewMode === 'cover' && detectedCoverInfo.effectiveCoverImage && coverPreviewSubMode === 'image'
                   ? 'p-0'
-                  : `p-6 sm:p-7 ${
+                  : `py-5 ${
                       borderStyle === 'ornate_spiritual'
                         ? 'border-4 border-double'
                         : borderStyle === 'double_classic'
@@ -2647,6 +2707,12 @@ export const ExportDesignModal: React.FC<ExportDesignModalProps> = ({
                 color: customColors.textColor || activeTheme.textColor,
                 borderColor: customColors.borderColor || activeTheme.borderColor,
                 fontFamily: `'${fontFamily}', 'Vazirmatn', sans-serif`,
+                ...(previewMode === 'cover' && detectedCoverInfo.effectiveCoverImage && coverPreviewSubMode === 'image'
+                  ? {}
+                  : {
+                      paddingLeft: `${Math.max(8, Math.round(customSideMarginMm * 2.2))}px`,
+                      paddingRight: `${Math.max(8, Math.round(customSideMarginMm * 2.2))}px`,
+                    }),
               }}
             >
               {/* Optional Subtle Watermark in Preview */}

@@ -264,6 +264,7 @@ export const DEFAULT_DESIGN_CONFIG: BookDesignConfig = {
   backgroundPattern: 'none',
   watermarkText: '',
   pageMargin: 'normal',
+  customSideMarginMm: 7,
   topMargin: 'normal',
   trimSize: 'ruqai',
   continuousFlow: true,

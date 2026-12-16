@@ -11,6 +11,7 @@ import { ProjectHeader } from './components/ProjectHeader.tsx';
 import { ChunkListSidebar } from './components/ChunkListSidebar.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { PrintDocument } from './components/PrintDocument.tsx';
+import { isStandardBookImageDimensions } from './utils/bookContentRules.ts';
 import { prepareChaptersForPrintAsync, type GroupedChapter } from './utils/exporter.ts';
 
 // Code-split heavy views and modals for sub-second FCP and minimal bundle size
@@ -502,20 +503,73 @@ export default function App() {
     // Allow React to paint PrintDocument into the DOM before invoking print()
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 
-    // Ensure embedded images are decoded before Chrome snapshots the print layout (capped at 3s)
-    const printRoot = document.querySelector('.print-doc-root');
+    // Temporarily expose .print-doc-root off-screen so Chromium actively loads and decodes all <img> elements
+    // before window.print(), then filter out broken, tiny dot/icon, strip, or repeating-logo images.
+    const printRoot = document.querySelector('.print-doc-root') as HTMLElement | null;
     if (printRoot) {
-      const imgs = Array.from(printRoot.querySelectorAll('img'));
-      if (imgs.length > 0) {
-        await Promise.race([
-          Promise.all(
-            imgs.map((img) =>
-              typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve()
-            )
-          ),
-          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
-        ]);
+      const hadHiddenClass = printRoot.classList.contains('hidden');
+      const prevCssText = printRoot.style.cssText;
+      printRoot.classList.remove('hidden');
+      printRoot.style.setProperty('display', 'block', 'important');
+      printRoot.style.setProperty('position', 'fixed', 'important');
+      printRoot.style.setProperty('left', '-99999px', 'important');
+      printRoot.style.setProperty('top', '0', 'important');
+      printRoot.style.setProperty('width', '780px', 'important');
+      printRoot.style.setProperty('opacity', '0.01', 'important');
+      printRoot.style.setProperty('pointer-events', 'none', 'important');
+
+      try {
+        const imgs = Array.from(printRoot.querySelectorAll('img'));
+        if (imgs.length > 0) {
+          await Promise.race([
+            Promise.all(
+              imgs.map(async (img) => {
+                if (!img.complete) {
+                  await new Promise<void>((resolve) => {
+                    const done = () => resolve();
+                    img.addEventListener('load', done, { once: true });
+                    img.addEventListener('error', done, { once: true });
+                  });
+                }
+                if (typeof img.decode === 'function') {
+                  await img.decode().catch(() => {});
+                }
+              })
+            ),
+            new Promise<void>((resolve) => setTimeout(resolve, 7500)),
+          ]);
+        }
+
+        // Prune broken, tiny/dot/bar, or repeated publisher-logo illustrations inside book chapters
+        const bodyImgs = Array.from(printRoot.querySelectorAll('.book-chapter-break img')) as HTMLImageElement[];
+        const srcCounts = new Map<string, number>();
+        for (const img of bodyImgs) {
+          const s = (img.getAttribute('src') || '').trim();
+          if (s) srcCounts.set(s, (srcCounts.get(s) || 0) + 1);
+        }
+
+        for (const img of bodyImgs) {
+          const s = (img.getAttribute('src') || '').trim();
+          const isBroken = !img.complete || img.naturalWidth === 0 || img.naturalHeight === 0;
+          const isNonStandard = !isStandardBookImageDimensions(img.naturalWidth, img.naturalHeight);
+          const isRepeatedLogo = Boolean(s) && (srcCounts.get(s) || 0) >= 3;
+
+          if (isBroken || isNonStandard || isRepeatedLogo) {
+            const container = img.closest('figure, .book-illustration-wrap, .book-illustration-figure');
+            if (container) {
+              container.remove();
+            } else {
+              img.remove();
+            }
+          }
+        }
+      } finally {
+        printRoot.style.cssText = prevCssText;
+        if (hadHiddenClass) {
+          printRoot.classList.add('hidden');
+        }
       }
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     }
 
     if (printCancelRef.current) return;

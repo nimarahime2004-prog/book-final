@@ -296,23 +296,87 @@
   border-radius: 0 !important;
 }
 
+.book-render-content p[style*="dotted"],
+.book-render-content p[style*="dashed"] {
+  border-bottom: none !important;
+}
+
+/* Compact end-of-book References / Bibliography / Endnotes formatting */
+.book-render-content .book-references-section {
+  font-size: 8.4pt !important;
+  line-height: 1.38 !important;
+  column-count: 2;
+  column-gap: 4.5mm;
+  margin-top: 6px !important;
+  margin-bottom: 6px !important;
+}
+
+.book-render-content.ref-single-col .book-references-section {
+  column-count: 1;
+}
+
+.book-render-content .book-references-section h1,
+.book-render-content .book-references-section h2,
+.book-render-content .book-references-section h3 {
+  column-span: all;
+  font-size: 12.5pt !important;
+  margin-top: 8px !important;
+  margin-bottom: 6px !important;
+  padding-bottom: 3px !important;
+}
+
+.book-render-content .book-references-section p,
+.book-render-content .book-references-section .book-ref-entry,
+.book-render-content .book-references-section .book-footnote {
+  font-size: 8.2pt !important;
+  line-height: 1.38 !important;
+  margin-top: 0 !important;
+  margin-bottom: 3px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  text-align: right !important;
+  text-align-last: auto !important;
+  text-justify: none !important;
+  break-inside: avoid;
+}
+
+.book-render-content .book-references-section .book-ref-num,
+.book-render-content .book-references-section .book-footnote-badge {
+  font-weight: 700;
+  font-size: 8pt !important;
+  padding: 0 3px !important;
+  margin-left: 3px !important;
+}
+
 /* Embedded illustrations & images styling */
+.book-illustration-figure > div,
+.book-illustration-wrap > div {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  display: block !important;
+}
+
 .book-embedded-image,
 .book-illustration-wrap img,
 .english-book-view img {
   max-width: 88% !important;
   height: auto !important;
-  margin: 1.5rem auto !important;
+  margin: 1rem auto !important;
   display: block !important;
-  border-radius: 0.75rem;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+  border-radius: 0.5rem;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
   page-break-inside: avoid;
   break-inside: avoid;
 }
 
-.book-illustration-wrap {
+.book-illustration-wrap,
+.book-illustration-figure {
   text-align: center;
-  margin: 1.5rem 0;
+  margin: 1.1rem 0;
   page-break-inside: avoid;
   break-inside: avoid;
 }

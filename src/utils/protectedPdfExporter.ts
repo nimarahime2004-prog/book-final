@@ -9,6 +9,12 @@ import {
   sanitizeTranslatedHtml,
   type GroupedChapter,
 } from './exporter.ts';
+import {
+  isStandardBookImageDimensions,
+  findRepeatedLogoImageSrcs,
+  isReferenceOrBibliographyChunk,
+  resolveSideMarginMm,
+} from './bookContentRules.ts';
 
 export interface ProtectedPdfProgress {
   phase: 'preparing' | 'rendering' | 'uploading' | 'encrypting' | 'done';
@@ -128,11 +134,11 @@ async function loadImageElement(src: string): Promise<HTMLImageElement | null> {
 }
 
 type FlowBlock =
-  | { type: 'chapterHeader'; title: string; divider: string }
-  | { type: 'h1' | 'h2' | 'h3'; text: string }
-  | { type: 'p'; text: string; isCaption?: boolean }
+  | { type: 'chapterHeader'; title: string; divider: string; isCompactRef?: boolean }
+  | { type: 'h1' | 'h2' | 'h3'; text: string; isCompactRef?: boolean }
+  | { type: 'p'; text: string; isCaption?: boolean; isCompactRef?: boolean }
   | { type: 'quote'; text: string }
-  | { type: 'listItem'; text: string; bullet: string }
+  | { type: 'listItem'; text: string; bullet: string; isCompactRef?: boolean }
   | { type: 'hr' }
   | { type: 'image'; src: string; caption?: string };
 
@@ -143,7 +149,7 @@ function splitTextIntoParagraphs(raw: string): string[] {
     .filter(Boolean);
 }
 
-function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
+function extractBlocksFromHtml(rawHtml: string, isCompactRef = false): FlowBlock[] {
   const sanitized = sanitizeTranslatedHtml(rawHtml || '');
   if (!sanitized.trim()) return [];
 
@@ -181,7 +187,7 @@ function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
 
     if (tag === 'figcaption') {
       const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t) blocks.push({ type: 'p', text: t, isCaption: true });
+      if (t) blocks.push({ type: 'p', text: t, isCaption: true, isCompactRef });
       return;
     }
 
@@ -192,19 +198,19 @@ function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
 
     if (tag === 'h1') {
       const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t) blocks.push({ type: 'h1', text: t });
+      if (t) blocks.push({ type: 'h1', text: t, isCompactRef });
       return;
     }
 
     if (tag === 'h2') {
       const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t) blocks.push({ type: 'h2', text: t });
+      if (t) blocks.push({ type: 'h2', text: t, isCompactRef });
       return;
     }
 
     if (tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
       const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t) blocks.push({ type: 'h3', text: t });
+      if (t) blocks.push({ type: 'h3', text: t, isCompactRef });
       return;
     }
 
@@ -220,7 +226,7 @@ function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
         const t = (li.textContent || '').replace(/\s+/g, ' ').trim();
         if (t) {
           const bullet = tag === 'ol' ? `${toPersianDigits(idx + 1)}.` : '•';
-          blocks.push({ type: 'listItem', text: t, bullet });
+          blocks.push({ type: 'listItem', text: t, bullet, isCompactRef });
         }
       });
       return;
@@ -238,7 +244,7 @@ function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
       }
 
       const lines = splitTextIntoParagraphs(getTextWithLineBreaks(node));
-      lines.forEach((line) => blocks.push({ type: 'p', text: line }));
+      lines.forEach((line) => blocks.push({ type: 'p', text: line, isCompactRef }));
 
       if (innerImgs.length > 0) {
         innerImgs.forEach((img) => {
@@ -259,21 +265,21 @@ function extractBlocksFromHtml(rawHtml: string): FlowBlock[] {
         Array.from(node.children).forEach((child) => walk(child));
       } else {
         const lines = splitTextIntoParagraphs(getTextWithLineBreaks(node));
-        lines.forEach((line) => blocks.push({ type: 'p', text: line }));
+        lines.forEach((line) => blocks.push({ type: 'p', text: line, isCompactRef }));
       }
       return;
     }
 
     const fallbackText = (node.textContent || '').replace(/\s+/g, ' ').trim();
     if (fallbackText) {
-      blocks.push({ type: 'p', text: fallbackText });
+      blocks.push({ type: 'p', text: fallbackText, isCompactRef });
     }
   };
 
   Array.from(root.children).forEach((child) => walk(child));
   if (blocks.length === 0) {
     const plain = (root.textContent || '').trim();
-    splitTextIntoParagraphs(plain).forEach((line) => blocks.push({ type: 'p', text: line }));
+    splitTextIntoParagraphs(plain).forEach((line) => blocks.push({ type: 'p', text: line, isCompactRef }));
   }
 
   return blocks;
@@ -501,12 +507,12 @@ function drawPageDecorations(
     ctx.restore();
   }
 
-  // 3. Page Border Frame
+  // 3. Page Border Frame (keep clear of text even on narrow user-defined margins)
   if (borderStyle && borderStyle !== 'none') {
     ctx.save();
     ctx.strokeStyle = borderColor;
-    const inset1 = 9 * scale;
-    const inset2 = 13 * scale;
+    const inset1 = Math.min(9 * scale, Math.max(2 * scale, sideMarginPx - 4 * scale));
+    const inset2 = Math.min(13 * scale, inset1 + 3.5 * scale);
 
     if (borderStyle === 'ornate_spiritual') {
       ctx.lineWidth = 2.0 * scale;
@@ -765,7 +771,7 @@ export async function downloadProtectedPdf(
       : 16) * mmToPt;
   const bottomMarginPt = 17 * mmToPt;
   const sideMarginPt =
-    (design.pageMargin === 'compact' ? 10 : design.pageMargin === 'generous' ? 18 : 13) * mmToPt;
+    resolveSideMarginMm(design.customSideMarginMm, design.pageMargin) * mmToPt;
 
   const topMarginPx = topMarginPt * scale;
   const bottomMarginPx = bottomMarginPt * scale;
@@ -1158,6 +1164,19 @@ export async function downloadProtectedPdf(
 
   const rightX = canvasW - sideMarginPx;
 
+  const allSectionHtmlsForLogos: string[] = [];
+  for (const ch of chapters) {
+    if (Array.isArray(ch.sections) && ch.sections.length > 0) {
+      for (const s of ch.sections) allSectionHtmlsForLogos.push(s.html);
+    } else if (ch.htmlContent) {
+      allSectionHtmlsForLogos.push(ch.htmlContent);
+    }
+  }
+  const repeatedLogos =
+    allSectionHtmlsForLogos.length >= 3
+      ? findRepeatedLogoImageSrcs(allSectionHtmlsForLogos, 3)
+      : new Set<string>();
+
   for (let cIdx = 0; cIdx < chapters.length; cIdx++) {
     const chapter = chapters[cIdx];
     const cleanTitle = cleanChapterTitle(chapter.title);
@@ -1168,16 +1187,32 @@ export async function downloadProtectedPdf(
         type: 'chapterHeader',
         title: cleanTitle,
         divider: theme.dividerSymbol || '❦ ✤ ❦',
+        isCompactRef: Boolean(chapter.isReferenceSection),
       });
     }
 
-    const sectionHtmls =
+    const sectionItems =
       Array.isArray(chapter.sections) && chapter.sections.length > 0
-        ? chapter.sections.map((s) => s.html)
-        : [chapter.htmlContent || ''];
+        ? chapter.sections.map((s) => ({
+            html: s.html,
+            isRef: Boolean(
+              chapter.isReferenceSection ||
+                s.isReferenceSection ||
+                isReferenceOrBibliographyChunk({ chapterTitle: cleanTitle, translatedHtml: s.html })
+            ),
+          }))
+        : [
+            {
+              html: chapter.htmlContent || '',
+              isRef: Boolean(
+                chapter.isReferenceSection ||
+                  isReferenceOrBibliographyChunk({ chapterTitle: cleanTitle, translatedHtml: chapter.htmlContent })
+              ),
+            },
+          ];
 
-    for (const secHtml of sectionHtmls) {
-      const parsed = extractBlocksFromHtml(secHtml);
+    for (const secItem of sectionItems) {
+      const parsed = extractBlocksFromHtml(secItem.html, secItem.isRef);
       allBlocks.push(...parsed);
     }
 
@@ -1197,11 +1232,11 @@ export async function downloadProtectedPdf(
 
     for (const block of allBlocks) {
       if (block.type === 'chapterHeader') {
-        const fontPx = h1Pt * scale;
-        const lineH = fontPx * 1.45;
+        const fontPx = (block.isCompactRef ? Math.min(h1Pt, 15.5) : h1Pt) * scale;
+        const lineH = fontPx * (block.isCompactRef ? 1.35 : 1.45);
         ctx.font = `800 ${fontPx}px ${fontFamilyCss}`;
         const lines = wrapWordsIntoLines(ctx, block.title, contentWidth);
-        const totalBlockH = lines.length * lineH + 28 * scale;
+        const totalBlockH = lines.length * lineH + (block.isCompactRef ? 16 : 28) * scale;
 
         await ensureSpaceOrPageBreak(totalBlockH);
 
@@ -1215,20 +1250,24 @@ export async function downloadProtectedPdf(
           ctx.fillText(l.words.join(' '), canvasW / 2, cursorY);
           cursorY += lineH;
         }
-        ctx.fillStyle = accentColor;
-        ctx.font = `600 ${11 * scale}px ${fontFamilyCss}`;
-        ctx.fillText(block.divider, canvasW / 2, cursorY + 2 * scale);
-        cursorY += 24 * scale;
+        if (!block.isCompactRef) {
+          ctx.fillStyle = accentColor;
+          ctx.font = `600 ${11 * scale}px ${fontFamilyCss}`;
+          ctx.fillText(block.divider, canvasW / 2, cursorY + 2 * scale);
+          cursorY += 24 * scale;
+        } else {
+          cursorY += 8 * scale;
+        }
         ctx.restore();
         continue;
       }
 
       if (block.type === 'h1') {
-        const fontPx = h1Pt * scale;
-        const lineH = fontPx * 1.45;
+        const fontPx = (block.isCompactRef ? Math.min(h1Pt, 15) : h1Pt) * scale;
+        const lineH = fontPx * (block.isCompactRef ? 1.35 : 1.45);
         ctx.font = `800 ${fontPx}px ${fontFamilyCss}`;
         const lines = wrapWordsIntoLines(ctx, block.text, contentWidth);
-        await ensureSpaceOrPageBreak(lines.length * lineH + 14 * scale);
+        await ensureSpaceOrPageBreak(lines.length * lineH + (block.isCompactRef ? 8 : 14) * scale);
 
         ctx.save();
         ctx.fillStyle = heading1Color;
@@ -1240,17 +1279,18 @@ export async function downloadProtectedPdf(
           ctx.fillText(l.words.join(' '), canvasW / 2, cursorY);
           cursorY += lineH;
         }
-        cursorY += 10 * scale;
+        cursorY += (block.isCompactRef ? 5 : 10) * scale;
         ctx.restore();
         continue;
       }
 
       if (block.type === 'h2' || block.type === 'h3') {
-        const fontPx = (block.type === 'h2' ? h2Pt : h3Pt) * scale;
-        const lineH = fontPx * 1.48;
+        const baseHeadingPt = block.type === 'h2' ? h2Pt : h3Pt;
+        const fontPx = (block.isCompactRef ? Math.min(baseHeadingPt, 12.5) : baseHeadingPt) * scale;
+        const lineH = fontPx * (block.isCompactRef ? 1.35 : 1.48);
         ctx.font = `700 ${fontPx}px ${fontFamilyCss}`;
         const lines = wrapWordsIntoLines(ctx, block.text, contentWidth);
-        await ensureSpaceOrPageBreak(lines.length * lineH + 10 * scale);
+        await ensureSpaceOrPageBreak(lines.length * lineH + (block.isCompactRef ? 6 : 10) * scale);
 
         ctx.save();
         ctx.fillStyle = block.type === 'h2' ? heading2Color : heading3Color;
@@ -1263,7 +1303,7 @@ export async function downloadProtectedPdf(
           ctx.fillText(l.words.join(' '), rightX, cursorY);
           cursorY += lineH;
         }
-        cursorY += 6 * scale;
+        cursorY += (block.isCompactRef ? 3 : 6) * scale;
         ctx.restore();
         continue;
       }
@@ -1283,8 +1323,9 @@ export async function downloadProtectedPdf(
       }
 
       if (block.type === 'image') {
+        if (repeatedLogos.has(block.src.trim())) continue;
         const imgEl = await loadImageElement(block.src);
-        if (!imgEl) continue;
+        if (!imgEl || !isStandardBookImageDimensions(imgEl.width, imgEl.height)) continue;
 
         const maxImgW = contentWidth * 0.92;
         const maxImgH = (contentBottomY - contentTopY) * 0.62;
@@ -1363,9 +1404,10 @@ export async function downloadProtectedPdf(
       }
 
       if (block.type === 'listItem') {
-        const fontPx = baseBodyPt * scale;
-        const lineH = fontPx * lineRatio;
-        const indentPx = 18 * scale;
+        const isRefItem = Boolean(block.isCompactRef);
+        const fontPx = (isRefItem ? 8.2 : baseBodyPt) * scale;
+        const lineH = fontPx * (isRefItem ? 1.36 : lineRatio);
+        const indentPx = (isRefItem ? 14 : 18) * scale;
         const innerW = contentWidth - indentPx;
         ctx.font = `400 ${fontPx}px ${fontFamilyCss}`;
         const lines = wrapWordsIntoLines(ctx, block.text, innerW);
@@ -1387,19 +1429,20 @@ export async function downloadProtectedPdf(
             ctx.font = `400 ${fontPx}px ${fontFamilyCss}`;
           }
 
-          drawRtlLine(ctx, lines[idx].words, rightX - indentPx, cursorY, innerW, isJustified, lines[idx].isLastLine);
+          drawRtlLine(ctx, lines[idx].words, rightX - indentPx, cursorY, innerW, isRefItem ? false : isJustified, lines[idx].isLastLine);
           ctx.restore();
           cursorY += lineH;
         }
-        cursorY += Math.max(4 * scale, paraGapPx * 0.45);
+        cursorY += isRefItem ? 2.5 * scale : Math.max(4 * scale, paraGapPx * 0.45);
         continue;
       }
 
-      // Standard Body Paragraph (<p>) or Caption
+      // Standard Body Paragraph (<p>), Caption, or Compact Reference Entry
       if (block.type !== 'p') continue;
       const isCaption = Boolean(block.isCaption);
-      const fontPx = (isCaption ? 9.5 : baseBodyPt) * scale;
-      const lineH = fontPx * (isCaption ? 1.55 : lineRatio);
+      const isRefPara = Boolean(block.isCompactRef) && !isCaption;
+      const fontPx = (isCaption ? 9.5 : isRefPara ? 8.2 : baseBodyPt) * scale;
+      const lineH = fontPx * (isCaption ? 1.55 : isRefPara ? 1.36 : lineRatio);
       ctx.font = `${isCaption ? 'italic 500' : '400'} ${fontPx}px ${fontFamilyCss}`;
       const lines = wrapWordsIntoLines(ctx, block.text, contentWidth);
 
@@ -1421,14 +1464,14 @@ export async function downloadProtectedPdf(
             rightX,
             cursorY,
             contentWidth,
-            isJustified,
+            isRefPara ? false : isJustified,
             lines[i].isLastLine
           );
         }
         ctx.restore();
         cursorY += lineH;
       }
-      cursorY += isCaption ? 10 * scale : paraGapPx;
+      cursorY += isCaption ? 10 * scale : isRefPara ? 3 * scale : paraGapPx;
     }
   }
 

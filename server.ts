@@ -23,6 +23,12 @@ import {
   resolveGeminiCandidateModels,
   startModelHealthRecoveryScheduler,
 } from './server/modelHealth.ts';
+import {
+  isStandardBookImageDimensions,
+  isUniformFlatImageStats,
+  findRepeatedLogoImageSrcs,
+  removeDisallowedImagesFromHtml,
+} from './src/utils/bookContentRules.ts';
 
 function cleanChapterTitle(title: string): string {
   if (!title) return 'فصل کتاب';
@@ -336,7 +342,7 @@ Translation Principles:
      * The main header (e.g. "Contents" or "Table of Contents") MUST be formatted as:
        <h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>
      * EVERY chapter title, section title, or listed item MUST be placed on its own separate line wrapped in a distinct element:
-       <p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">[عنوان فصل]</p>
+       <p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">[عنوان فصل]</p>
        or <h2 style="color: #2b6cb0; font-size: 17pt; margin-top: 22px; margin-bottom: 10px;">[عنوان سرتیتر]</h2>
      * If the source text ends a line or paragraph for each heading, you MUST preserve that 1-to-1 line separation in Persian.
 
@@ -922,7 +928,7 @@ app.post('/api/translate', async (req, res) => {
     (rawLines.length >= 3 && rawLines.every(l => l.length < 80) && rawLines.length / (cleanEnglishText.split(/\s+/).length || 1) > 0.15);
 
   const tocDirective = isTableOfContents
-    ? `\n[TABLE OF CONTENTS & HEADINGS DIRECTIVE]\nThis chunk consists of a Table of Contents (فهرست مطالب) or a list of chapter headings/short lines. Every single line MUST be placed on its own separate line wrapped in a distinct element: <p style="line-height: 2.2; font-size: 13pt; margin-bottom: 12px; border-bottom: 1px dotted #cbd5e1; padding-bottom: 6px; text-align: right;">[عنوان فصل]</p>. Translate "Contents" or "Table of Contents" as <h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>. STRICTLY DO NOT merge these entries into a single paragraph or running sentence!\n`
+    ? `\n[TABLE OF CONTENTS & HEADINGS DIRECTIVE]\nThis chunk consists of a Table of Contents (فهرست مطالب) or a list of chapter headings/short lines. Every single line MUST be placed on its own separate line wrapped in a distinct element: <p style="line-height: 2.1; font-size: 13pt; margin-bottom: 10px; padding-bottom: 2px; text-align: right;">[عنوان فصل]</p>. Translate "Contents" or "Table of Contents" as <h1 style="color: #1a365d; font-size: 24pt; margin-bottom: 24px; text-align: center; font-weight: 800;">فهرست مطالب</h1>. STRICTLY DO NOT merge these entries into a single paragraph or running sentence! Do NOT add dotted or dashed underlines under entries.\n`
     : '';
 
   // Build the User Prompt with dedicated book cache and zero-summarization guarantee
@@ -1618,21 +1624,36 @@ app.post('/api/import/file', async (req, res) => {
 
       let imageIdx = 0;
       const options = {
-        convertImage: mammoth.images.imgElement((image: any) => {
-          imageIdx++;
-          totalImagesCount++;
-          return image.read('base64').then((imageBuffer: string) => {
+        convertImage: mammoth.images.imgElement(async (image: any) => {
+          try {
+            const imageBuffer: string = await image.read('base64');
+            const rawBuf = Buffer.from(imageBuffer, 'base64');
+            if (rawBuf.length < 1500) {
+              return { src: '__SKIP_SMALL_IMG__', alt: '' };
+            }
+            const imgMeta = await sharp(rawBuf, { limitInputPixels: 40_000_000 }).metadata();
+            if (!isStandardBookImageDimensions(imgMeta.width || 0, imgMeta.height || 0)) {
+              return { src: '__SKIP_SMALL_IMG__', alt: '' };
+            }
+            const imgStats = await sharp(rawBuf, { limitInputPixels: 40_000_000 }).stats();
+            if (isUniformFlatImageStats(imgStats.channels)) {
+              return { src: '__SKIP_SMALL_IMG__', alt: '' };
+            }
+            imageIdx++;
+            totalImagesCount++;
             return {
               src: `data:${image.contentType};base64,${imageBuffer}`,
-              class: 'book-embedded-image rounded-xl shadow-md my-4 max-w-full mx-auto block border border-slate-300',
+              class: 'book-embedded-image my-4 max-w-full mx-auto block',
               alt: `تصویر شماره ${imageIdx} کتاب`,
             };
-          });
+          } catch {
+            return { src: '__SKIP_SMALL_IMG__', alt: '' };
+          }
         }),
       };
 
       const result = await mammoth.convertToHtml({ buffer }, options);
-      const html = result.value;
+      const html = (result.value || '').replace(/<img\b[^>]*\bsrc=["']__SKIP_SMALL_IMG__["'][^>]*>/gi, '');
 
       // Extract sections based on h1, h2, or paragraph flow
       const rawBlocks = html.split(/(?=<h[1-3][^>]*>)/gi).filter(b => b.trim().length > 0);
@@ -1715,8 +1736,7 @@ app.post('/api/import/file', async (req, res) => {
         const width = imgObj.width;
         const height = imgObj.height;
 
-        if (width < 28 || height < 28 || width * height < 900) return null;
-        if (width / height > 25 || height / width > 25) return null;
+        if (!isStandardBookImageDimensions(width, height)) return null;
 
         let channels: 1 | 3 | 4 = 3;
         if (imgObj.kind === 1) {
@@ -1765,10 +1785,8 @@ app.post('/api/import/file', async (req, res) => {
           });
 
           const stats = await image.stats();
-          // Filter out solid white masks, blank background boxes, and empty spacers
-          const isSolidWhite = stats.channels.every(c => c.mean > 240 && c.stdev < 3.0);
-          const isExtremeWhite = stats.channels.every(c => c.mean > 252);
-          if (isSolidWhite || isExtremeWhite) {
+          // Filter out solid white/black/flat color masks, blank boxes, icons, and spacers
+          if (isUniformFlatImageStats(stats.channels)) {
             return null;
           }
 
@@ -1792,13 +1810,11 @@ app.post('/api/import/file', async (req, res) => {
         }
       };
 
-      // Helper to render figure HTML for embedded images
+      // Helper to render clean publication figure HTML without dark pill boxes
       const formatImageFigure = (imgSrc: string, pageNum: number, imgNum: number) => {
-        return `\n<figure class="book-illustration-figure my-8 text-center" style="page-break-inside: avoid; break-inside: avoid;">
-  <div class="inline-block p-2 rounded-2xl bg-slate-900/40 border border-slate-700/60 shadow-lg max-w-full overflow-hidden">
-    <img src="${imgSrc}" class="book-embedded-image rounded-xl max-h-[520px] max-w-full mx-auto object-contain block bg-transparent" alt="تصویر صفحه ${pageNum} کتاب" />
-  </div>
-  <figcaption class="text-xs text-slate-400 mt-2 font-medium">تصویر ${imgNum} - صفحه ${pageNum}</figcaption>
+        return `\n<figure class="book-illustration-figure my-6 text-center" style="page-break-inside: avoid; break-inside: avoid;">
+  <img src="${imgSrc}" class="book-embedded-image max-h-[520px] max-w-full mx-auto object-contain block" alt="تصویر صفحه ${pageNum} کتاب" />
+  <figcaption class="text-xs opacity-70 mt-2 font-medium">تصویر ${imgNum} - صفحه ${pageNum}</figcaption>
 </figure>`;
       };
 
@@ -2074,7 +2090,15 @@ app.post('/api/import/file', async (req, res) => {
           const imgFile = zip.file(item.zipPath);
           if (imgFile) {
             try {
-              const b64 = await imgFile.async('base64');
+              const rawBuf = await imgFile.async('nodebuffer');
+              if (!rawBuf || rawBuf.length < 1500) continue;
+              if (!item.mediaType.includes('svg')) {
+                const imgMeta = await sharp(rawBuf, { limitInputPixels: 40_000_000 }).metadata();
+                if (!isStandardBookImageDimensions(imgMeta.width || 0, imgMeta.height || 0)) continue;
+                const imgStats = await sharp(rawBuf, { limitInputPixels: 40_000_000 }).stats();
+                if (isUniformFlatImageStats(imgStats.channels)) continue;
+              }
+              const b64 = rawBuf.toString('base64');
               const dataUrl = `data:${item.mediaType};base64,${b64}`;
               imageMap.set(item.zipPath, dataUrl);
               const bName = item.zipPath.split('/').pop() || '';
@@ -2235,6 +2259,25 @@ app.post('/api/import/file', async (req, res) => {
         hasImages: false,
         imageCount: 0,
       });
+    }
+
+    // Remove repeating publisher logos / header icons / dot markers appearing across >= 3 chunks
+    if (chunks.length >= 3) {
+      const repeatedLogos = findRepeatedLogoImageSrcs(
+        chunks.map((c) => c.englishText || ''),
+        3
+      );
+      if (repeatedLogos.size > 0) {
+        for (const ch of chunks) {
+          if (ch.englishText && ch.englishText.includes('<img')) {
+            ch.englishText = removeDisallowedImagesFromHtml(ch.englishText, repeatedLogos);
+            const imgMatches = ch.englishText.match(/<img[^>]*>/gi) || [];
+            ch.imageCount = imgMatches.length;
+            ch.hasImages = imgMatches.length > 0;
+          }
+        }
+        totalImagesCount = chunks.reduce((acc, c) => acc + (c.imageCount || 0), 0);
+      }
     }
 
     return res.json({

@@ -6,6 +6,7 @@ import {
   extractLeadingCoverImageFromChapters,
   type GroupedChapter,
 } from '../utils/exporter.ts';
+import { resolveSideMarginMm } from '../utils/bookContentRules.ts';
 
 interface PrintDocumentProps {
   project: BookProject;
@@ -185,12 +186,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
 
   const bottomMarginMm = showRunningFooter ? 17 : 14;
 
-  const horizontalMarginMm =
-    design.pageMargin === 'compact'
-      ? 9
-      : design.pageMargin === 'generous'
-      ? 17
-      : 12;
+  const horizontalMarginMm = resolveSideMarginMm(design.customSideMarginMm, design.pageMargin);
 
   const hasChapterFrame =
     design.borderStyle === 'ornate_spiritual' ||
@@ -198,7 +194,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
     design.borderStyle === 'thin_modern';
 
   // Keep total side margin balanced even when a decorative frame is enabled (avoids double-padding squeeze)
-  const wrapperHorizontalMm = hasChapterFrame ? Math.max(6, horizontalMarginMm - 3) : horizontalMarginMm;
+  const wrapperHorizontalMm = hasChapterFrame ? Math.max(1.5, horizontalMarginMm - 2.2) : horizontalMarginMm;
   const horizontalPaddingStyle = `${wrapperHorizontalMm}mm`;
   const paragraphSpacingClass = `p-spacing-${design.paragraphSpacing || 'normal'}`;
   const isJustified = design.textAlignment !== 'right';
@@ -492,11 +488,11 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
                 key={`${chapter.chapterKey}_${idx}`}
                 className={`book-chapter-break ${design.continuousFlow === false && idx > 0 ? 'force-page-break' : ''} pt-2 ${
                   design.borderStyle === 'ornate_spiritual'
-                    ? 'px-3 py-3 rounded-xl border-2 border-double my-3'
+                    ? 'px-2 py-3 rounded-xl border-2 border-double my-3'
                     : design.borderStyle === 'double_classic'
-                    ? 'px-3 py-3 rounded-xl border-4 border-double my-3'
+                    ? 'px-2 py-3 rounded-xl border-4 border-double my-3'
                     : design.borderStyle === 'thin_modern'
-                    ? 'px-3 py-3 rounded-xl border my-3'
+                    ? 'px-2 py-3 rounded-xl border my-3'
                     : ''
                 }`}
                 style={{
@@ -505,7 +501,9 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
                 }}
               >
                 <div
-                  className={`book-render-content ${fontSizeClass} ${paragraphSpacingClass} ${textAlignClass}`}
+                  className={`book-render-content ${fontSizeClass} ${paragraphSpacingClass} ${textAlignClass} ${
+                    design.trimSize === 'pocket' ? 'ref-single-col' : ''
+                  }`}
                   style={{
                     lineHeight: lineSpacingStyle,
                   }}
@@ -513,7 +511,11 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
                   {sections.map(sec => (
                     <div
                       key={sec.id}
-                      className="book-render-section"
+                      className={
+                        sec.isReferenceSection || chapter.isReferenceSection
+                          ? 'book-render-section book-references-section'
+                          : 'book-render-section'
+                      }
                       dangerouslySetInnerHTML={{ __html: sec.html }}
                     />
                   ))}

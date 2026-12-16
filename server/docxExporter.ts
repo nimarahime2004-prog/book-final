@@ -8,6 +8,16 @@ import { db, type User } from './db.ts';
 import { resolveImageSourceToBuffer } from './assetStore.ts';
 import { BOOK_THEMES, DEFAULT_DESIGN_CONFIG } from '../src/constants/themes.ts';
 import type { BookDesignConfig } from '../src/types.ts';
+import {
+  isStandardBookImageDimensions,
+  isUniformFlatImageStats,
+  findRepeatedLogoImageSrcs,
+  removeDisallowedImagesFromHtml,
+  cleanEmbeddedImageWrappers,
+  stripDottedTocUnderlines,
+  isReferenceOrBibliographyChunk,
+  resolveSideMarginMm,
+} from '../src/utils/bookContentRules.ts';
 
 function getRequestUser(req: express.Request): User | null {
   const authHeader = req.headers.authorization;
@@ -153,10 +163,14 @@ function recoverMissingChunkImages(englishText: string | undefined, translatedHt
   return updated;
 }
 
-function sanitizeChunkHtml(html: string, seenImgSrcs: Set<string>): string {
+function sanitizeChunkHtml(
+  html: string,
+  seenImgSrcs: Set<string>,
+  blockedImgSrcs?: Set<string>
+): string {
   if (!html || typeof html !== 'string') return '';
 
-  let sanitized = stripBookUrls(html)
+  let sanitized = stripDottedTocUnderlines(cleanEmbeddedImageWrappers(stripBookUrls(html)))
     .replace(/<span[^>]*style=["'][^"']*#(?:9b2c2c|c53030|e53e3e)[^"']*["'][^>]*>([^<]*)<\/span>/gi, '$1')
     .replace(/<span[^>]*class=["'][^"']*highlight[^"']*["'][^>]*>([^<]*)<\/span>/gi, '$1')
     .replace(/<h[1-3][^>]*>\s*مقدمه و بخش نخست\s*(?:\([^\)]*\))?\s*<\/h[1-3]>/gi, '')
@@ -171,6 +185,10 @@ function sanitizeChunkHtml(html: string, seenImgSrcs: Set<string>): string {
     .replace(/(?:<p[^>]*>)?\s*(?:Please provide the text|If you provide the text|Waiting for the text)[^<]{0,300}(?:<\/p>)?/gi, '')
     .trim();
 
+  if (blockedImgSrcs && blockedImgSrcs.size > 0 && sanitized.includes('<img')) {
+    sanitized = removeDisallowedImagesFromHtml(sanitized, blockedImgSrcs);
+  }
+
   if (sanitized.includes('<img')) {
     sanitized = sanitized.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (match, src) => {
       if (!src) return '';
@@ -181,7 +199,7 @@ function sanitizeChunkHtml(html: string, seenImgSrcs: Set<string>): string {
     });
     sanitized = sanitized
       .replace(/<figure[^>]*>\s*<\/figure>/gi, '')
-      .replace(/<div class="[^"]*book-illustration-wrap[^"]*">\s*<\/div>/gi, '');
+      .replace(/<div[^>]*class=["'][^"']*book-illustration-wrap[^"']*["'][^>]*>\s*<\/div>/gi, '');
   }
 
   return sanitized;
@@ -251,10 +269,30 @@ async function normalizeImageBufferForDocx(
     let imgBuffer = resolved.buffer;
     const maxWidth = options.maxWidth || (options.isCover ? 1400 : 1050);
 
-    // Detect actual image magic bytes
     const isPng = imgBuffer[0] === 0x89 && imgBuffer[1] === 0x50 && imgBuffer[2] === 0x4e && imgBuffer[3] === 0x47;
     const isJpg = imgBuffer[0] === 0xff && imgBuffer[1] === 0xd8;
     const isGif = imgBuffer[0] === 0x47 && imgBuffer[1] === 0x49 && imgBuffer[2] === 0x46;
+
+    // Filter out tiny icons, decorative dots, thin divider bars, and solid blank rectangles for body illustrations
+    if (!options.isCover) {
+      try {
+        const probeMeta = await sharp(imgBuffer, { limitInputPixels: 40_000_000 }).metadata();
+        const w = probeMeta.width || 0;
+        const h = probeMeta.height || 0;
+        if (!isStandardBookImageDimensions(w, h)) {
+          return null;
+        }
+        const stats = await sharp(imgBuffer, { limitInputPixels: 40_000_000 }).stats();
+        if (isUniformFlatImageStats(stats.channels)) {
+          return null;
+        }
+      } catch {
+        const dims = getImageDimensions(imgBuffer);
+        if (!isStandardBookImageDimensions(dims.width, dims.height)) {
+          return null;
+        }
+      }
+    }
 
     // For GIF animations or already small valid JPEGs/PNGs under 180KB, check dimensions quickly or keep as-is
     if (isGif && imgBuffer.length <= 450 * 1024) {
@@ -393,15 +431,15 @@ function getServerDocxPageDimensions(trimSize?: string): {
 }
 
 function detectAndStripLeadingCoverImage(
-  chapters: Array<{ title: string; chunkHtmls: string[] }>,
+  chapters: Array<{ title: string; chunkItems: Array<{ html: string; isRef: boolean }> }>,
   explicitCoverImage?: string
-): { coverImageSrc: string; chapters: Array<{ title: string; chunkHtmls: string[] }> } {
+): { coverImageSrc: string; chapters: Array<{ title: string; chunkItems: Array<{ html: string; isRef: boolean }> }> } {
   const manual = explicitCoverImage?.trim() || '';
-  if (!Array.isArray(chapters) || chapters.length === 0 || !chapters[0].chunkHtmls?.length) {
+  if (!Array.isArray(chapters) || chapters.length === 0 || !chapters[0].chunkItems?.length) {
     return { coverImageSrc: manual, chapters };
   }
 
-  const firstHtml = chapters[0].chunkHtmls[0] || '';
+  const firstHtml = chapters[0].chunkItems[0].html || '';
   const imgMatch = /<img\b[^>]*\bsrc=["']((?:data:image\/|\/api\/book-assets\/)[^"']+)["'][^>]*>/i.exec(firstHtml);
   const firstImgSrc = imgMatch ? imgMatch[1] : '';
 
@@ -434,14 +472,14 @@ function detectAndStripLeadingCoverImage(
     .trim();
 
   const remainingWords = countWords(cleanedHtml);
-  const nextChapters = chapters.map(ch => ({ ...ch, chunkHtmls: [...ch.chunkHtmls] }));
+  const nextChapters = chapters.map(ch => ({ ...ch, chunkItems: [...ch.chunkItems] }));
   if (remainingWords === 0 && !cleanedHtml.includes('<img')) {
-    nextChapters[0].chunkHtmls.shift();
-    if (nextChapters[0].chunkHtmls.length === 0) {
+    nextChapters[0].chunkItems.shift();
+    if (nextChapters[0].chunkItems.length === 0) {
       nextChapters.shift();
     }
   } else {
-    nextChapters[0].chunkHtmls[0] = cleanedHtml;
+    nextChapters[0].chunkItems[0] = { ...nextChapters[0].chunkItems[0], html: cleanedHtml };
   }
 
   return { coverImageSrc: resolvedCover, chapters: nextChapters };
@@ -476,7 +514,7 @@ async function generateDocxBufferForRequest(
     let rawOriginalTitle = typeof body.originalTitle === 'string' ? body.originalTitle.trim() : '';
     let incomingDesignConfig: Partial<BookDesignConfig> = (body.designConfig && typeof body.designConfig === 'object') ? body.designConfig : {};
 
-    let chapterSources: Array<{ title: string; chunkHtmls: string[] }> = [];
+    let chapterSources: Array<{ title: string; chunkItems: Array<{ html: string; isRef: boolean }> }> = [];
     const sharedSeenImgSrcs = new Set<string>();
 
     onProgress?.(5, 'در حال خواندن محتوای کتاب از سرور...');
@@ -536,15 +574,31 @@ async function generateDocxBufferForRequest(
             (c.translatedHtml || c.translatedText).trim().length > 0
         );
 
+        const repeatedLogos =
+          validChunks.length >= 3
+            ? findRepeatedLogoImageSrcs(
+                validChunks.map((c) => c.translatedHtml || c.englishText || ''),
+                3
+              )
+            : undefined;
+
         const pageChunkCount = validChunks.filter(c => /^(صفحه|page)\s*\d+/i.test((c.chapterTitle || '').trim())).length;
         const isPageBased = pageChunkCount >= Math.min(2, validChunks.length);
 
-        let currentGroup: { key: string; title: string; chunkHtmls: string[] } | null = null;
-        for (const chunk of validChunks) {
+        let currentGroup: { key: string; title: string; chunkItems: Array<{ html: string; isRef: boolean }> } | null = null;
+        let inTrailingRefFlow = false;
+
+        for (let ci = 0; ci < validChunks.length; ci++) {
+          const chunk = validChunks[ci];
           const cleanedTitle = cleanChapterTitle(chunk.chapterTitle || 'فصل کتاب');
+          const isRef = isReferenceOrBibliographyChunk(chunk) || (inTrailingRefFlow && ci > validChunks.length * 0.65);
+          if (isRef && ci > validChunks.length * 0.65) {
+            inTrailingRefFlow = true;
+          }
+
           const rawHtml = chunk.translatedHtml || (chunk.translatedText ? `<p>${chunk.translatedText}</p>` : '');
           const recoveredHtml = recoverMissingChunkImages(chunk.englishText, rawHtml);
-          const sanitized = sanitizeChunkHtml(recoveredHtml, sharedSeenImgSrcs);
+          const sanitized = sanitizeChunkHtml(recoveredHtml, sharedSeenImgSrcs, repeatedLogos);
           if (!sanitized) continue;
 
           const isThisChunkPage = /^(صفحه|page)\s*\d+/i.test(cleanedTitle);
@@ -558,10 +612,10 @@ async function generateDocxBufferForRequest(
           const groupTitle = isPageBased && isThisChunkPage ? '' : cleanedTitle;
 
           if (!currentGroup || currentGroup.key !== key) {
-            currentGroup = { key, title: groupTitle, chunkHtmls: [sanitized] };
+            currentGroup = { key, title: groupTitle, chunkItems: [{ html: sanitized, isRef }] };
             chapterSources.push(currentGroup);
           } else {
-            currentGroup.chunkHtmls.push(sanitized);
+            currentGroup.chunkItems.push({ html: sanitized, isRef });
           }
         }
       }
@@ -573,9 +627,11 @@ async function generateDocxBufferForRequest(
         if (!ch) continue;
         const html = sanitizeChunkHtml(String(ch.htmlContent || ''), sharedSeenImgSrcs);
         if (html) {
+          const cleanedTitle = cleanChapterTitle(ch.title || '');
+          const isRef = isReferenceOrBibliographyChunk({ chapterTitle: cleanedTitle, translatedHtml: html });
           chapterSources.push({
-            title: cleanChapterTitle(ch.title || ''),
-            chunkHtmls: [html],
+            title: cleanedTitle,
+            chunkItems: [{ html, isRef }],
           });
         }
       }
@@ -1038,8 +1094,9 @@ async function generateDocxBufferForRequest(
         );
       }
 
-      const totalChunksAll = Math.max(1, chapterSources.reduce((acc, c) => acc + c.chunkHtmls.length, 0));
-      for (const chunkHtml of ch.chunkHtmls) {
+      const totalChunksAll = Math.max(1, chapterSources.reduce((acc, c) => acc + c.chunkItems.length, 0));
+      for (const item of ch.chunkItems) {
+        const isCompactRef = item.isRef;
         processedChunkCounter++;
         // Cooperative yield every 8 chunks so Node event loop never stalls on 200-600+ page books
         if (processedChunkCounter % 8 === 0) {
@@ -1048,11 +1105,11 @@ async function generateDocxBufferForRequest(
           await new Promise<void>(resolve => setImmediate(resolve));
         }
 
-        const blocks = extractHtmlBlocks(chunkHtml);
+        const blocks = extractHtmlBlocks(item.html);
         for (const blk of blocks) {
           if (blk.kind === 'img' && blk.imageDataUrl) {
             try {
-              const norm = await normalizeImageBufferForDocx(blk.imageDataUrl);
+              const norm = await normalizeImageBufferForDocx(blk.imageDataUrl, { isCover: false });
               if (norm && norm.buffer && norm.buffer.length > 16) {
                 const size = getProportionalDocxSize(norm.buffer);
                 docChildren.push(
@@ -1103,13 +1160,13 @@ async function generateDocxBufferForRequest(
               new Paragraph({
                 heading: HeadingLevel.HEADING_1,
                 alignment: AlignmentType.CENTER,
-                spacing: { before: 480, after: 260 },
+                spacing: { before: isCompactRef ? 240 : 480, after: isCompactRef ? 120 : 260 },
                 bidirectional: true,
                 children: [
                   new TextRun({
                     text: plain,
                     font: fontDef,
-                    size: h1DocxSize,
+                    size: isCompactRef ? Math.min(h1DocxSize, 32) : h1DocxSize,
                     bold: true,
                     color: h1Color,
                     rightToLeft: true,
@@ -1122,13 +1179,13 @@ async function generateDocxBufferForRequest(
               new Paragraph({
                 heading: HeadingLevel.HEADING_2,
                 alignment: AlignmentType.START,
-                spacing: { before: 380, after: 180 },
+                spacing: { before: isCompactRef ? 160 : 380, after: isCompactRef ? 80 : 180 },
                 bidirectional: true,
                 children: [
                   new TextRun({
                     text: plain,
                     font: fontDef,
-                    size: h2DocxSize,
+                    size: isCompactRef ? Math.min(h2DocxSize, 26) : h2DocxSize,
                     bold: true,
                     color: h2Color,
                     rightToLeft: true,
@@ -1141,13 +1198,13 @@ async function generateDocxBufferForRequest(
               new Paragraph({
                 heading: HeadingLevel.HEADING_3,
                 alignment: AlignmentType.START,
-                spacing: { before: 280, after: 140 },
+                spacing: { before: isCompactRef ? 120 : 280, after: isCompactRef ? 60 : 140 },
                 bidirectional: true,
                 children: [
                   new TextRun({
                     text: plain,
                     font: fontDef,
-                    size: h3DocxSize,
+                    size: isCompactRef ? Math.min(h3DocxSize, 22) : h3DocxSize,
                     bold: true,
                     color: h3Color,
                     rightToLeft: true,
@@ -1185,24 +1242,37 @@ async function generateDocxBufferForRequest(
               })
             );
           } else if (blk.kind === 'footnote') {
-            docChildren.push(
-              new Paragraph({
-                alignment: AlignmentType.START,
-                spacing: { before: 140, after: 140, line: 340 },
-                bidirectional: true,
-                border: {
-                  top: { color: 'CBD5E1', size: 6, style: BorderStyle.DASHED },
-                },
-                children: parseHtmlToTextRuns(innerHtml, '475569', 20),
-              })
-            );
+            if (isCompactRef) {
+              docChildren.push(
+                new Paragraph({
+                  alignment: AlignmentType.START,
+                  spacing: { before: 0, after: 35, line: 235 },
+                  bidirectional: true,
+                  children: parseHtmlToTextRuns(innerHtml, textColor, 16),
+                })
+              );
+            } else {
+              docChildren.push(
+                new Paragraph({
+                  alignment: AlignmentType.START,
+                  spacing: { before: 140, after: 140, line: 340 },
+                  bidirectional: true,
+                  border: {
+                    top: { color: 'CBD5E1', size: 6, style: BorderStyle.DASHED },
+                  },
+                  children: parseHtmlToTextRuns(innerHtml, '475569', 20),
+                })
+              );
+            }
           } else {
-            const runs = parseHtmlToTextRuns(innerHtml, textColor, bodyDocxSize);
+            const runs = parseHtmlToTextRuns(innerHtml, textColor, isCompactRef ? 16 : bodyDocxSize);
             if (runs.length > 0) {
               docChildren.push(
                 new Paragraph({
-                  alignment: paraAlignment,
-                  spacing: { line: pLineSpacing, before: pSpacingBefore, after: pSpacingAfter },
+                  alignment: isCompactRef ? AlignmentType.START : paraAlignment,
+                  spacing: isCompactRef
+                    ? { line: 235, before: 0, after: 35 }
+                    : { line: pLineSpacing, before: pSpacingBefore, after: pSpacingAfter },
                   bidirectional: true,
                   children: runs,
                 })
@@ -1231,7 +1301,17 @@ async function generateDocxBufferForRequest(
       );
     }
 
-    const marginTwips = design.pageMargin === 'compact' ? 850 : design.pageMargin === 'generous' ? 1440 : 1080;
+    const topMarginMm =
+      design.topMargin === 'compact'
+        ? 12
+        : design.topMargin === 'generous'
+        ? 22
+        : design.topMargin === 'extra_generous'
+        ? 28
+        : 16;
+    const topMarginTwips = Math.round(topMarginMm * 56.7);
+    const sideMarginMm = resolveSideMarginMm(design.customSideMarginMm, design.pageMargin);
+    const sideMarginTwips = Math.round(sideMarginMm * 56.7);
 
     const doc = new Document({
       styles: {
@@ -1261,10 +1341,10 @@ async function generateDocxBufferForRequest(
             page: {
               size: { width: pageDims.widthTwips, height: pageDims.heightTwips },
               margin: {
-                top: marginTwips,
-                bottom: marginTwips,
-                left: marginTwips,
-                right: marginTwips,
+                top: topMarginTwips,
+                bottom: topMarginTwips,
+                left: sideMarginTwips,
+                right: sideMarginTwips,
               },
             },
           },
